@@ -35,6 +35,17 @@ for bad_tag in v3.10.2 3.11.0 v3.11 "v3.11.0; rm -rf /"; do
     check_not "«${bad_tag}» отклоняется" v "$bad_tag"
 done
 
+echo "xui_install_action (выбор действия модуля 05: install/upgrade/downgrade/keep)"
+check "пустая CUR_XUI + latest -> install"        test "$(xui_install_action "" latest)" == "install"
+check "пустая CUR_XUI + v3.12.0 -> install"       test "$(xui_install_action "" v3.12.0)" == "install"
+check "3.10.2 + latest -> upgrade"                test "$(xui_install_action 3.10.2 latest)" == "upgrade"
+check "3.10.2 + v3.12.0 -> upgrade"               test "$(xui_install_action 3.10.2 v3.12.0)" == "upgrade"
+check "3.11.0 + latest -> keep"                   test "$(xui_install_action 3.11.0 latest)" == "keep"
+check "3.12.0 + latest -> keep"                   test "$(xui_install_action 3.12.0 latest)" == "keep"
+check "3.12.0 + v3.12.0 -> keep"                  test "$(xui_install_action 3.12.0 v3.12.0)" == "keep"
+check "3.11.0 + v3.12.0 -> upgrade"               test "$(xui_install_action 3.11.0 v3.12.0)" == "upgrade"
+check "3.12.0 + v3.11.0 -> downgrade"             test "$(xui_install_action 3.12.0 v3.11.0)" == "downgrade"
+
 echo "resolve_latest_xui_version (определение последнего релиза 3x-ui)"
 CURL_MOCK="$TMP/curl_mock"
 mkdir -p "$CURL_MOCK"

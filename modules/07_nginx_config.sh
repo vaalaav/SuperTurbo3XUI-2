@@ -162,7 +162,6 @@ http {
     limit_req_zone \$binary_remote_addr zone=bot:1m rate=5r/s;
     limit_req_zone \$binary_remote_addr zone=scan:1m rate=1r/s;
     limit_req_zone \$binary_remote_addr zone=auth_limit:10m rate=3r/m;
-    limit_req_zone \$binary_remote_addr zone=panel_limit:10m rate=10r/s;
     limit_conn_zone \$binary_remote_addr zone=addr:1m;
     limit_req_status 429;
 

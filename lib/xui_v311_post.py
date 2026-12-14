@@ -33,6 +33,13 @@ def apply_subscription_settings(
     s["subJsonPath"] = jp
     s["subJsonURI"] = f"https://{env['DOMAIN']}{jp}"
 
+    # В 3x-ui >= 3.12.0 доступен встроенный rate-limit подписки (429 Retry-After, учитывает trustedProxyCIDRs).
+    if "subRateLimitEnable" in s:
+        s["subRateLimitEnable"] = True
+        raw_rl = s.get("subRateLimit")
+        if not isinstance(raw_rl, int) or isinstance(raw_rl, bool) or raw_rl <= 0:
+            s["subRateLimit"] = 60
+
     if enable_routing:
         happ_uri = xui_api.build_happ_routing_uri(env["DOMAIN"], env.get("GEO_PATH", ""), use_mirror)
         incy_uri = xui_api.build_incy_routing_uri()

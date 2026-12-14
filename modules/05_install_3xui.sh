@@ -47,31 +47,45 @@ install_xui_release() {
 }
 
 CUR_XUI=$(xui_installed_version)
-if [[ -z "$CUR_XUI" ]]; then
-    TARGET_XUI_TAG="$XUI_VERSION"
-    if [[ "$TARGET_XUI_TAG" == "latest" ]]; then
-        TARGET_XUI_TAG=$(resolve_latest_xui_version)
-    fi
-    install_xui_release "$TARGET_XUI_TAG"
-elif ! version_ge "$CUR_XUI" "$XUI_MIN_VERSION"; then
-    TARGET_XUI_TAG="$XUI_VERSION"
-    if [[ "$TARGET_XUI_TAG" == "latest" ]]; then
-        TARGET_XUI_TAG=$(resolve_latest_xui_version)
-    fi
-    log_warn "Установлена 3x-ui ${CUR_XUI}, проекту нужна не ниже ${XUI_MIN_VERSION} — обновляю до ${TARGET_XUI_TAG}."
-    # Панель останавливается до копирования: SQLite в режиме WAL держит свежие записи в x-ui.db-wal.
-    systemctl stop x-ui 2>/dev/null || true
-    [[ -d /etc/x-ui ]] && log_info "Бэкап базы панели: $(backup_path /etc/x-ui "x-ui-db")"
-    install_xui_release "$TARGET_XUI_TAG"
-else
-    log_info "3x-ui ${CUR_XUI} уже установлена — обновляю конфигурацию..."
-fi
+XUI_ACTION=$(xui_install_action "$CUR_XUI" "$XUI_VERSION")
+SAVED_XUI_VERSION="$XUI_VERSION"
+case "$XUI_ACTION" in
+    install)
+        TARGET_XUI_TAG="$XUI_VERSION"
+        if [[ "$TARGET_XUI_TAG" == "latest" ]]; then
+            TARGET_XUI_TAG=$(resolve_latest_xui_version)
+        fi
+        install_xui_release "$TARGET_XUI_TAG"
+        ;;
+    upgrade)
+        TARGET_XUI_TAG="$XUI_VERSION"
+        if [[ "$TARGET_XUI_TAG" == "latest" ]]; then
+            TARGET_XUI_TAG=$(resolve_latest_xui_version)
+        fi
+        if ! version_ge "$CUR_XUI" "$XUI_MIN_VERSION"; then
+            log_warn "Установлена 3x-ui ${CUR_XUI}, проекту нужна не ниже ${XUI_MIN_VERSION} — обновляю до ${TARGET_XUI_TAG}."
+        else
+            log_info "Обновляю 3x-ui с ${CUR_XUI} до ${TARGET_XUI_TAG}..."
+        fi
+        # Панель останавливается до копирования: SQLite в режиме WAL держит свежие записи в x-ui.db-wal.
+        systemctl stop x-ui 2>/dev/null || true
+        [[ -d /etc/x-ui ]] && log_info "Бэкап базы панели: $(backup_path /etc/x-ui "x-ui-db")"
+        install_xui_release "$TARGET_XUI_TAG"
+        ;;
+    downgrade)
+        log_warn "3x-ui ${CUR_XUI} уже установлена и новее запрошенной ${XUI_VERSION} — понижение версии не выполняется, обновляю конфигурацию..."
+        SAVED_XUI_VERSION="v${CUR_XUI}"
+        ;;
+    keep)
+        log_info "3x-ui ${CUR_XUI} уже установлена — обновляю конфигурацию..."
+        ;;
+esac
 
 XUI_VER=$(xui_installed_version)
 [[ -n "$XUI_VER" ]] || log_err "Бинарник 3x-ui не найден после установки (${XUI_BIN})."
 version_ge "$XUI_VER" "$XUI_MIN_VERSION" \
     || log_err "После установки версия 3x-ui ${XUI_VER} ниже требуемой ${XUI_MIN_VERSION}."
-save_var XUI_VERSION "$XUI_VERSION"
+save_var XUI_VERSION "$SAVED_XUI_VERSION"
 save_var ENABLE_IP_LIMIT "$ENABLE_IP_LIMIT"
 save_var CLIENT_IP_LIMIT "$CLIENT_IP_LIMIT"
 log_ok "Версия 3x-ui: ${XUI_VER}"
