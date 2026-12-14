@@ -32,7 +32,7 @@ usage() {
   --from <модуль>    Запустить начиная с указанного модуля
   --resume           Продолжить с последнего незавершённого модуля
   --config <файл>    Неинтерактивный запуск с готовым state.env
-  --xui-version <v> Версия 3x-ui (тег релиза, не ниже v${XUI_MIN_VERSION}; по умолчанию ${XUI_DEFAULT_VERSION})
+  --xui-version <v> Версия 3x-ui (latest или тег релиза, не ниже v${XUI_MIN_VERSION}; по умолчанию ${XUI_DEFAULT_VERSION})
   --list             Показать список доступных модулей
   -h, --help         Справка
 EOF

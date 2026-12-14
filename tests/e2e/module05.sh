@@ -344,7 +344,7 @@ scenario_traffic() {
 
     step "подписка, как её получает клиент: 443 → Reality → nginx → сервер подписки"
     load_state
-    local sub links reality xhttp
+    local sub sub_json links reality xhttp
     sub=$(curl -fsS --max-time 15 --cacert "/etc/nginx/ssl/${DOMAIN}/fullchain.pem" \
           --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/${SUB_PATH}/${SUB_ID}") || die "подписка недоступна через 443"
     # Подписка 3x-ui по умолчанию в base64; если шифрование подписки выключено — открытым текстом.
@@ -353,6 +353,15 @@ scenario_traffic() {
     xhttp=$(grep -m1 'type=xhttp' <<<"$links" || true)
     [[ -n "$reality" && -n "$xhttp" ]] || die "в подписке нет обеих ссылок: ${links}"
     echo "  ok   подписка отдаёт ссылки Reality и XHTTP"
+
+    [[ -n "${SUB_JSON_PATH:-}" ]] || die "SUB_JSON_PATH не задан в state.env"
+    sub_json=$(curl -fsS --max-time 15 --cacert "/etc/nginx/ssl/${DOMAIN}/fullchain.pem" \
+          --resolve "${DOMAIN}:443:127.0.0.1" "https://${DOMAIN}/${SUB_JSON_PATH}/${SUB_ID}") || die "JSON-подписка недоступна через 443"
+    jq -e 'type == "array" and length >= 2' <<<"$sub_json" >/dev/null || die "JSON-подписка не содержит оба профиля: ${sub_json}"
+    if grep -q 'ru-available-only-inside' <<<"$sub_json"; then
+        die "JSON-подписка содержит нестандартный тег ru-available-only-inside"
+    fi
+    echo "  ok   JSON-подписка отдаёт валидные профили без нестандартных geo-категорий"
 
     step "трафик через оба транспорта"
     probe_link "$reality" https://www.gstatic.com/generate_204 ok "Reality"

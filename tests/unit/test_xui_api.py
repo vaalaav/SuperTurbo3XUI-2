@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import copy
 import io
 import json
 import os
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.parse
@@ -23,6 +25,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
 import xui_api  # noqa: E402
+import xui_v311_post  # noqa: E402
 
 DOMAIN = "node.example.com"
 # Встроенный шаблон Xray панели 3x-ui v3.11.0 (internal/web/service/config.json).
@@ -632,6 +635,146 @@ class DetectCountryLabelTest(unittest.TestCase):
     def test_returns_node_when_all_providers_fail(self) -> None:
         with mock.patch.object(xui_api.urllib.request, "urlopen", side_effect=RuntimeError("offline")):
             self.assertEqual(xui_api.detect_country_label("203.0.113.10"), "🌐 Node")
+
+
+class SubscriptionSettingsTest(unittest.TestCase):
+    """Настройки JSON-подписки и профилей Happ/INCY."""
+
+    def test_routing_uris_use_client_specific_schemes(self) -> None:
+        happ = xui_api.build_happ_routing_uri(DOMAIN, "assets/geo/123", use_mirror=True)
+        incy = xui_api.build_incy_routing_uri()
+        self.assertTrue(happ.startswith("happ://routing/onadd/"))
+        self.assertTrue(incy.startswith("incy://routing/onadd/"))
+        happ_payload = json.loads(base64.b64decode(happ.removeprefix("happ://routing/onadd/")).decode("utf-8"))
+        self.assertEqual(happ_payload["Geositeurl"], f"https://{DOMAIN}/assets/geo/123/geosite.dat")
+
+        incy_b64 = incy.removeprefix("incy://routing/onadd/")
+        self.assertEqual(len(incy_b64), 1572)
+        self.assertTrue(incy_b64.endswith("In0K"))
+        incy_raw = base64.b64decode(incy_b64).decode("utf-8")
+        self.assertTrue(incy_raw.endswith("\n"))
+        incy_payload = json.loads(incy_raw)
+        self.assertEqual(incy_payload["Name"], "RoscomVPN")
+        self.assertEqual(incy_payload["RemoteDns"], "8.8.8.8")
+        self.assertEqual(incy_payload["DomesticDns"], "77.88.8.8")
+        self.assertEqual(incy_payload["RemoteDNSType"], "DoH")
+        self.assertEqual(incy_payload["RemoteDNSDomain"], "https://8.8.8.8/dns-query")
+        self.assertEqual(incy_payload["DomesticDNSType"], "DoH")
+        self.assertEqual(incy_payload["DomesticDNSDomain"], "https://77.88.8.8/dns-query")
+        self.assertEqual(
+            incy_payload["Geoipurl"],
+            "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/geoip.dat",
+        )
+        self.assertEqual(
+            incy_payload["Geositeurl"],
+            "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/geosite.dat",
+        )
+        self.assertEqual(incy_payload["LastUpdated"], "1797183064")
+        self.assertEqual(
+            incy_payload["DnsHosts"],
+            {"lkfl2.nalog.ru": "213.24.64.175", "lknpd.nalog.ru": "213.24.64.181"},
+        )
+        self.assertIn("geosite:whitelist", incy_payload["DirectSites"])
+        self.assertEqual(incy_payload["DirectIp"], ["geoip:private", "geoip:direct"])
+        self.assertIn("geosite:google-play", incy_payload["ProxySites"])
+        self.assertEqual(incy_payload["BlockSites"], ["geosite:win-spy", "geosite:torrent", "geosite:category-ads"])
+        self.assertEqual(incy_payload["DomainStrategy"], "IPIfNonMatch")
+        self.assertEqual(incy_payload["FakeDNS"], "false")
+
+    def test_sub_json_rules_avoid_nonstandard_ru_available_only_inside(self) -> None:
+        rules = xui_api.build_sub_json_rules()
+        serialized = json.dumps(rules)
+        self.assertNotIn("ru-available-only-inside", serialized)
+        self.assertNotIn("ext:", serialized)
+        self.assertIn("geosite:category-ru", serialized)
+        self.assertIn("geoip:ru", serialized)
+
+    def test_apply_subscription_settings_configures_incy_and_json_rules(self) -> None:
+        class DummyApi:
+            def __init__(self, current: dict) -> None:
+                self.current = current
+                self.updated: dict | None = None
+
+            def get_settings(self) -> dict:
+                return dict(self.current)
+
+            def update_settings(self, settings_obj: dict) -> None:
+                self.updated = dict(settings_obj)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.env"
+            state.write_text("DOMAIN=node.example.com\nSUB_JSON_PATH=old\n", encoding="utf-8")
+            api = DummyApi({"subJsonPath": "/"})
+            sub_json_path = xui_v311_post.apply_subscription_settings(
+                api,
+                {"DOMAIN": DOMAIN, "GEO_PATH": "assets/geo/abc", "ENABLE_GEO_MIRROR": "true", "ENABLE_HAPP": "true"},
+                state_path=state,
+            )
+            self.assertTrue(sub_json_path)
+            self.assertIsNotNone(api.updated)
+            assert api.updated is not None
+            self.assertTrue(api.updated["subEnable"])
+            self.assertTrue(api.updated["subJsonEnable"])
+            self.assertEqual(api.updated["subJsonPath"], f"/{sub_json_path}/")
+            self.assertEqual(api.updated["subJsonURI"], f"https://{DOMAIN}/{sub_json_path}/")
+            self.assertTrue(api.updated["subRoutingRules"].startswith("happ://routing/onadd/"))
+            self.assertEqual(api.updated["subIncyRoutingRules"], xui_api.build_incy_routing_uri())
+            self.assertNotIn("ru-available-only-inside", api.updated["subJsonRules"])
+            self.assertIn(f"SUB_JSON_PATH={sub_json_path}", state.read_text(encoding="utf-8").splitlines())
+
+    def test_apply_subscription_settings_respects_disabled_routing(self) -> None:
+        class DummyApi:
+            def __init__(self) -> None:
+                self.updated: dict | None = None
+
+            def get_settings(self) -> dict:
+                return {"subJsonPath": "/subjson/"}
+
+            def update_settings(self, settings_obj: dict) -> None:
+                self.updated = dict(settings_obj)
+
+        api = DummyApi()
+        sub_json_path = xui_v311_post.apply_subscription_settings(
+            api,
+            {"DOMAIN": DOMAIN, "ENABLE_HAPP": "false"},
+            state_path=None,
+        )
+        self.assertEqual(sub_json_path, "subjson")
+        assert api.updated is not None
+        self.assertTrue(api.updated["subJsonEnable"])
+        self.assertFalse(api.updated["subEnableRouting"])
+        self.assertFalse(api.updated["subIncyEnableRouting"])
+        self.assertEqual(api.updated["subJsonRules"], "")
+        self.assertEqual(api.updated["subRoutingRules"], "")
+        self.assertEqual(api.updated["subIncyRoutingRules"], "")
+
+
+class WaitXrayRunningTest(unittest.TestCase):
+    """Ожидание устойчивого запуска Xray по /panel/api/server/status."""
+
+    @staticmethod
+    def _client_with_status(xray_status: dict) -> xui_api.XuiApiClient:
+        client = xui_api.XuiApiClient("41234", "p", "u", "pw")
+        client._req = mock.MagicMock(return_value={"success": True, "obj": {"xray": xray_status}})
+        return client
+
+    def test_succeeds_when_running_without_error_msg(self) -> None:
+        client = self._client_with_status({"state": "running", "errorMsg": ""})
+        with mock.patch.object(xui_api.time, "sleep"):
+            client.wait_xray_running(timeout=5.0, settle=0.0, stable_polls=2)
+
+    def test_raises_when_running_with_held_back_error_msg(self) -> None:
+        client = self._client_with_status({"state": "running", "errorMsg": "config refused: tcp :443 already in use"})
+        with mock.patch.object(xui_api.time, "sleep"), self.assertRaises(RuntimeError) as ctx:
+            client.wait_xray_running(timeout=5.0, settle=0.0, stable_polls=2)
+        self.assertIn("Xray не запустился после применения конфигурации", str(ctx.exception))
+        self.assertIn("config refused", str(ctx.exception))
+
+    def test_raises_when_state_is_error(self) -> None:
+        client = self._client_with_status({"state": "error", "errorMsg": "bind failed"})
+        with mock.patch.object(xui_api.time, "sleep"), self.assertRaises(RuntimeError) as ctx:
+            client.wait_xray_running(timeout=5.0, settle=0.0, stable_polls=2)
+        self.assertIn("bind failed", str(ctx.exception))
 
 
 if __name__ == "__main__":

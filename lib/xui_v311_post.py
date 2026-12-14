@@ -1,42 +1,75 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import json
 import os
 import pathlib
 import sys
-import urllib.parse
-import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xui_api  # noqa: E402 — импорт после добавления каталога lib в sys.path
 
-e = os.environ
-base = f"http://127.0.0.1:{e['PANEL_PORT']}/{e['PANEL_PATH']}"
-# Постоянный токен проекта (ensure_xui_api_token в lib/common.sh). Вызов -getApiToken здесь
-# перевыпускал бы токен при каждом запуске и аннулировал предыдущий.
-tok = e.get("XUI_API_TOKEN", "").strip()
-if not tok:
-    sys.exit("XUI_API_TOKEN не задан: модуль должен вызвать ensure_xui_api_token перед этим скриптом.")
-def req(path, data=None, form=False):
-    h = {"Authorization": "Bearer " + tok}
-    body = urllib.parse.urlencode(data).encode() if form else json.dumps(data or {}).encode()
-    h["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
-    with urllib.request.urlopen(urllib.request.Request(base + path, body, h), timeout=20) as r:
-        res = json.loads(r.read().decode())
-    if isinstance(res, dict) and res.get("success") is False:
-        raise RuntimeError(f"API 3x-ui отклонил {path}: {res.get('msg') or res}")
-    return res
-s = req("/panel/api/setting/all")["obj"]
-jp = "/" + (s.get("subJsonPath") or os.urandom(8).hex()).strip("/") + "/"
-uri = xui_api.build_happ_routing_uri(e["DOMAIN"], e.get("GEO_PATH", ""), e.get("ENABLE_GEO_MIRROR", "").lower() in ("true", "y", "1"))
-jr = json.dumps([
-    {"type": "field", "outboundTag": "direct", "ip": ["geoip:private", "geoip:ru"]},
-    {"type": "field", "outboundTag": "direct", "domain": ["geosite:category-ru", "geosite:ru-available-only-inside", "domain:ru", "domain:su", "domain:xn--p1ai"]}])
-for k in ("subEnable", "subJsonEnable", "subHappAutoDetect", "happLinkEnable", "subEnableRouting",
-          "subIncyAppAutoDetect", "subIncyEnableRouting"):
-    s[k] = True
-s.update(subJsonPath=jp, subJsonURI=f"https://{e['DOMAIN']}{jp}", subJsonRules=jr, subRoutingRules=uri, subIncyRoutingRules=uri)
-req("/panel/api/setting/update", s)
-sp = pathlib.Path("/etc/3xui-node/state.env")
-if sp.exists():
-    ls = [line for line in sp.read_text().splitlines() if not line.startswith("SUB_JSON_PATH=")]
-    sp.write_text("\n".join(ls + [f"SUB_JSON_PATH={jp.strip('/')}"]) + "\n")
+
+def _is_truthy(val: str | None, default: bool = False) -> bool:
+    if val is None or not val.strip():
+        return default
+    return val.strip().lower() in ("true", "y", "yes", "1")
+
+
+def apply_subscription_settings(
+    api: xui_api.XuiApiClient,
+    env: dict[str, str],
+    state_path: pathlib.Path | None = pathlib.Path("/etc/3xui-node/state.env"),
+) -> str:
+    """Настраивает JSON-подписку и роутинг Happ/INCY в панели 3x-ui >= 3.11.0."""
+    s = api.get_settings()
+    raw_jp = (s.get("subJsonPath") or "").strip("/")
+    jp = f"/{raw_jp or os.urandom(8).hex()}/"
+    enable_routing = _is_truthy(env.get("ENABLE_HAPP"), default=True)
+    use_mirror = _is_truthy(env.get("ENABLE_GEO_MIRROR"), default=False)
+
+    s["subEnable"] = True
+    s["subJsonEnable"] = True
+    s["subJsonPath"] = jp
+    s["subJsonURI"] = f"https://{env['DOMAIN']}{jp}"
+
+    if enable_routing:
+        happ_uri = xui_api.build_happ_routing_uri(env["DOMAIN"], env.get("GEO_PATH", ""), use_mirror)
+        incy_uri = xui_api.build_incy_routing_uri()
+        jr = json.dumps(xui_api.build_sub_json_rules())
+        for k in (
+            "subHappAutoDetect",
+            "happLinkEnable",
+            "subEnableRouting",
+            "subIncyAppAutoDetect",
+            "subIncyEnableRouting",
+        ):
+            s[k] = True
+        s.update(subJsonRules=jr, subRoutingRules=happ_uri, subIncyRoutingRules=incy_uri)
+    else:
+        for k in ("subEnableRouting", "subIncyEnableRouting"):
+            s[k] = False
+        s.update(subJsonRules="", subRoutingRules="", subIncyRoutingRules="")
+
+    api.update_settings(s)
+    sub_json_path = jp.strip("/")
+    if state_path is not None and state_path.exists():
+        ls = [line for line in state_path.read_text().splitlines() if not line.startswith("SUB_JSON_PATH=")]
+        state_path.write_text("\n".join(ls + [f"SUB_JSON_PATH={sub_json_path}"]) + "\n")
+    return sub_json_path
+
+
+def main() -> None:
+    e = os.environ
+    # Постоянный токен проекта (ensure_xui_api_token в lib/common.sh). Вызов -getApiToken здесь
+    # перевыпускал бы токен при каждом запуске и аннулировал предыдущий.
+    tok = e.get("XUI_API_TOKEN", "").strip()
+    if not tok:
+        sys.exit("XUI_API_TOKEN не задан: модуль должен вызвать ensure_xui_api_token перед этим скриптом.")
+    api = xui_api.XuiApiClient(e["PANEL_PORT"], e["PANEL_PATH"], e.get("PANEL_USER", ""), e.get("PANEL_PASS", ""))
+    api.login()
+    apply_subscription_settings(api, dict(e))
+
+
+if __name__ == "__main__":
+    main()
