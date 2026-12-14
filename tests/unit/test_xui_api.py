@@ -749,5 +749,33 @@ class SubscriptionSettingsTest(unittest.TestCase):
         self.assertEqual(api.updated["subIncyRoutingRules"], "")
 
 
+class WaitXrayRunningTest(unittest.TestCase):
+    """Ожидание устойчивого запуска Xray по /panel/api/server/status."""
+
+    @staticmethod
+    def _client_with_status(xray_status: dict) -> xui_api.XuiApiClient:
+        client = xui_api.XuiApiClient("41234", "p", "u", "pw")
+        client._req = mock.MagicMock(return_value={"success": True, "obj": {"xray": xray_status}})
+        return client
+
+    def test_succeeds_when_running_without_error_msg(self) -> None:
+        client = self._client_with_status({"state": "running", "errorMsg": ""})
+        with mock.patch.object(xui_api.time, "sleep"):
+            client.wait_xray_running(timeout=5.0, settle=0.0, stable_polls=2)
+
+    def test_raises_when_running_with_held_back_error_msg(self) -> None:
+        client = self._client_with_status({"state": "running", "errorMsg": "config refused: tcp :443 already in use"})
+        with mock.patch.object(xui_api.time, "sleep"), self.assertRaises(RuntimeError) as ctx:
+            client.wait_xray_running(timeout=5.0, settle=0.0, stable_polls=2)
+        self.assertIn("Xray не запустился после применения конфигурации", str(ctx.exception))
+        self.assertIn("config refused", str(ctx.exception))
+
+    def test_raises_when_state_is_error(self) -> None:
+        client = self._client_with_status({"state": "error", "errorMsg": "bind failed"})
+        with mock.patch.object(xui_api.time, "sleep"), self.assertRaises(RuntimeError) as ctx:
+            client.wait_xray_running(timeout=5.0, settle=0.0, stable_polls=2)
+        self.assertIn("bind failed", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
