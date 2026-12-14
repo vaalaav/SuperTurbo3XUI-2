@@ -48,7 +48,7 @@
 - Шаблон Xray читается и сохраняется через `/panel/api/xray/` и `/panel/api/xray/update`; пользовательские маршруты (AI-модуль) переносятся при повторном запуске модуля 05.
 - Профиль маршрутизации INCY переведён на отдельный `incy://`-профиль RoscomVPN; добавлена проверка JSON-подписки и проброс `X-Forwarded-Proto` для `SUB_JSON_PATH` в Nginx.
 - `my3xui clean` дополнительно удаляет `/var/log/x-ui` и `/etc/default/x-ui`.
-- Удалены неиспользуемые зоны `auth_limit` и `panel_limit` из `/etc/nginx/nginx.conf` (экономия ~20 МБ RAM).
+- Удалена неиспользуемая зона `panel_limit` из `/etc/nginx/nginx.conf` (экономия ~10 МБ RAM).
 
 ### Fixed
 
