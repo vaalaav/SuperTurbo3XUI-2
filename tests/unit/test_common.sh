@@ -28,11 +28,45 @@ check_not "пустая версия не проходит"  version_ge "" 3.11.
 
 echo "validate_xui_version (вызывает log_err и выходит)"
 v() { ( validate_xui_version "$1" ) >/dev/null 2>&1; }
+check     "latest принимается"         v latest
 check     "v3.11.0 принимается"        v v3.11.0
 check     "v3.12.0 принимается"        v v3.12.0
-for bad_tag in v3.10.2 3.11.0 latest v3.11 "v3.11.0; rm -rf /"; do
+for bad_tag in v3.10.2 3.11.0 v3.11 "v3.11.0; rm -rf /"; do
     check_not "«${bad_tag}» отклоняется" v "$bad_tag"
 done
+
+echo "resolve_latest_xui_version (определение последнего релиза 3x-ui)"
+CURL_MOCK="$TMP/curl_mock"
+mkdir -p "$CURL_MOCK"
+cat <<'EOF' > "$CURL_MOCK/curl"
+#!/usr/bin/env bash
+case "$*" in
+    *"github.com/MHSanaei/3x-ui/releases/latest"*)
+        if [[ "${MOCK_REDIRECT_FAIL:-false}" == "true" ]]; then
+            printf 'https://github.com/MHSanaei/3x-ui/releases/latest'
+        else
+            printf '%s' "${MOCK_REDIRECT_URL:-https://github.com/MHSanaei/3x-ui/releases/tag/v3.12.0}"
+        fi
+        ;;
+    *"api.github.com/repos/MHSanaei/3x-ui/releases/latest"*)
+        printf '%s\n' "${MOCK_API_JSON:-{\"tag_name\":\"v3.12.1\"}}"
+        ;;
+    *)
+        exit 1
+        ;;
+esac
+EOF
+chmod +x "$CURL_MOCK/curl"
+r_tag=$(env PATH="$CURL_MOCK:$PATH" bash -c 'source "$1/lib/common.sh"; resolve_latest_xui_version' _ "$REPO")
+check "редирект releases/latest возвращает v3.12.0" test "$r_tag" == "v3.12.0"
+r_api=$(env PATH="$CURL_MOCK:$PATH" MOCK_REDIRECT_FAIL=true bash -c 'source "$1/lib/common.sh"; resolve_latest_xui_version' _ "$REPO")
+check "запасной путь через GitHub API возвращает v3.12.1" test "$r_api" == "v3.12.1"
+check_not "версия ниже 3.11.0 отклоняется" \
+    env PATH="$CURL_MOCK:$PATH" MOCK_REDIRECT_URL="https://github.com/MHSanaei/3x-ui/releases/tag/v3.10.2" \
+    bash -c 'source "$1/lib/common.sh"; resolve_latest_xui_version >/dev/null 2>&1' _ "$REPO"
+check_not "пустой ответ без тега завершается ошибкой" \
+    env PATH="$CURL_MOCK:$PATH" MOCK_REDIRECT_FAIL=true MOCK_API_JSON="{}" \
+    bash -c 'source "$1/lib/common.sh"; resolve_latest_xui_version >/dev/null 2>&1' _ "$REPO"
 
 echo "save_var / load_state: значения со спецсимволами переживают запись и чтение"
 pw='-Kq7!x#P2&m_Z@9w^R+e= $(touch '"$TMP"'/pwned) `id`'

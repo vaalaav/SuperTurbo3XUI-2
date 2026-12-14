@@ -424,6 +424,14 @@ run_audit() {
             else
                 echo -e "  ${bad} Подписка вернула HTTP ${sub_code}"
             fi
+            if [[ -n "${SUB_JSON_PATH:-}" ]]; then
+                sub_code=$(curl "${curl_sub[@]}" "https://${DOMAIN}/${SUB_JSON_PATH}/${SUB_ID}" || echo "000")
+                if [[ "$sub_code" == "200" && -s "$sub_tmp" ]] && jq -e . "$sub_tmp" >/dev/null 2>&1; then
+                    echo -e "  ${ok} JSON-подписка https://${DOMAIN}/${SUB_JSON_PATH}/... доступна (HTTP 200)"
+                else
+                    echo -e "  ${bad} JSON-подписка вернула HTTP ${sub_code} или невалидный JSON"
+                fi
+            fi
             rm -f "$sub_tmp"
         fi
 

@@ -21,7 +21,7 @@ BACKUP_ROOT="${BACKUP_ROOT:-/root/3xui-node-backups}"
 LOG_FILE="${LOG_FILE:-/var/log/3xui-node-install.log}"
 
 # 3x-ui: проект использует REST API версии 3.11 (клиенты, хосты, токены), поэтому ниже неё не работает.
-XUI_DEFAULT_VERSION="v3.11.0"
+XUI_DEFAULT_VERSION="latest"
 XUI_MIN_VERSION="3.11.0"
 XUI_BIN="/usr/local/x-ui/x-ui"
 XUI_TOKEN_NAME="3xui-node"
@@ -144,11 +144,34 @@ xui_installed_version() {
     "$XUI_BIN" -v 2>/dev/null | head -n 1 | tr -d '[:space:]' | sed 's/^v//'
 }
 
-# Тег релиза 3x-ui вида vX.Y.Z не ниже минимально поддерживаемого.
+# Тег релиза 3x-ui вида vX.Y.Z не ниже минимально поддерживаемого или latest.
 validate_xui_version() {
     local tag="$1"
-    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || log_err "Версия 3x-ui должна быть тегом релиза вида v3.11.0 (получено: ${tag})."
+    [[ "$tag" == "latest" ]] && return 0
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || log_err "Версия 3x-ui должна быть latest или тегом релиза вида v3.11.0 (получено: ${tag})."
     version_ge "$tag" "$XUI_MIN_VERSION" || log_err "Нужна 3x-ui не ниже v${XUI_MIN_VERSION} (запрошена ${tag})."
+}
+
+# Определяет тег последнего стабильного релиза 3x-ui (предпочитает HTTP-редирект GitHub, без лимита API).
+resolve_latest_xui_version() {
+    local url tag=""
+    url=$(curl -sSLI -o /dev/null -w '%{url_effective}' --retry 3 --connect-timeout 15 --max-time 30 \
+        "https://github.com/MHSanaei/3x-ui/releases/latest" 2>/dev/null || true)
+    if [[ "$url" == *"/tag/"* ]]; then
+        tag="${url##*/tag/}"
+        tag="${tag%$'\r'}"
+    fi
+    if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        tag=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 30 \
+            "https://api.github.com/repos/MHSanaei/3x-ui/releases/latest" 2>/dev/null \
+            | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1 || true)
+        tag="${tag%$'\r'}"
+    fi
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || log_err "Не удалось определить последний релиз 3x-ui на GitHub."
+    version_ge "$tag" "$XUI_MIN_VERSION" \
+        || log_err "Последний релиз 3x-ui (${tag}) ниже минимально поддерживаемой v${XUI_MIN_VERSION}."
+    printf '%s\n' "$tag"
 }
 
 # Код ответа панели на запрос с токеном: 200 — токен рабочий, 401 — отклонён, 000 — панель недоступна.

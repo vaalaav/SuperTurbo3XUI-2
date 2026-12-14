@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Проверяет результат модуля 05 по фактическому состоянию панели, а не по выводу модуля.
-# Переменные: EXPECT_VERSION (по умолчанию 3.11.0). Код возврата 0 — все проверки прошли.
+# Переменные: EXPECT_VERSION (необязательно; иначе сверяет XUI_VERSION или проверяет >= 3.11.0). Код возврата 0 — все проверки прошли.
 set -uo pipefail
 
 # shellcheck source=/dev/null
@@ -12,7 +12,18 @@ bad() { echo "  FAIL $*"; fail=$((fail + 1)); }
 api() { curl -s --max-time 10 -H "Authorization: Bearer ${XUI_API_TOKEN}" "$B$1" "${@:2}"; }
 
 v=$(/usr/local/x-ui/x-ui -v 2>/dev/null)
-[[ "$v" == "${EXPECT_VERSION:-3.11.0}" ]] && ok "версия $v" || bad "версия '$v', ожидалась ${EXPECT_VERSION:-3.11.0}"
+if [[ -n "${EXPECT_VERSION:-}" ]]; then
+    [[ "$v" == "$EXPECT_VERSION" ]] && ok "версия $v" || bad "версия '$v', ожидалась ${EXPECT_VERSION}"
+elif [[ -n "${XUI_VERSION:-}" && "${XUI_VERSION}" != "latest" ]]; then
+    exp="${XUI_VERSION#v}"
+    [[ "$v" == "$exp" ]] && ok "версия $v" || bad "версия '$v', ожидалась ${exp}"
+else
+    if [[ -n "$v" && "$(printf '3.11.0\n%s\n' "$v" | sort -V | head -n 1)" == "3.11.0" ]]; then
+        ok "версия $v (>= 3.11.0)"
+    else
+        bad "версия '$v', ожидалась >= 3.11.0"
+    fi
+fi
 ss -tln | grep -q "127.0.0.1:${PANEL_PORT}\b" && ok "панель слушает 127.0.0.1:${PANEL_PORT}" || bad "панель не на 127.0.0.1:${PANEL_PORT}"
 if ss -tln | grep -qE "(0\.0\.0\.0|\*|\[::\]):${PANEL_PORT}\b"; then bad "панель слушает публичный интерфейс"; else ok "публичного слушателя панели нет"; fi
 cert=$(/usr/local/x-ui/x-ui setting -getCert true 2>/dev/null | awk -F': *' '/^(cert|key):/ {printf "%s", $2}')
@@ -64,6 +75,16 @@ if [[ "${ENABLE_GEO_MIRROR:-false}" == "true" ]]; then
     else
         bad "зеркало geo-файлов не совпадает с файлами панели"
     fi
+fi
+
+if [[ "${ENABLE_HAPP:-true}" == "true" ]]; then
+    settings_json=$(api /panel/api/setting/all -X POST)
+    happ_rule=$(jq -r '.obj.subRoutingRules // ""' <<<"$settings_json")
+    incy_rule=$(jq -r '.obj.subIncyRoutingRules // ""' <<<"$settings_json")
+    [[ "$happ_rule" == happ://routing/onadd/* ]] \
+        && ok "Happ routing задан (happ://routing/onadd/...)" || bad "некорректный subRoutingRules: ${happ_rule}"
+    [[ "$incy_rule" == incy://routing/onadd/* ]] \
+        && ok "INCY routing задан (incy://routing/onadd/...)" || bad "некорректный subIncyRoutingRules: ${incy_rule}"
 fi
 
 if [[ "${ENABLE_IP_LIMIT:-true}" == "true" ]]; then

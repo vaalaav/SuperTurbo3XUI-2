@@ -48,13 +48,21 @@ install_xui_release() {
 
 CUR_XUI=$(xui_installed_version)
 if [[ -z "$CUR_XUI" ]]; then
-    install_xui_release "$XUI_VERSION"
+    TARGET_XUI_TAG="$XUI_VERSION"
+    if [[ "$TARGET_XUI_TAG" == "latest" ]]; then
+        TARGET_XUI_TAG=$(resolve_latest_xui_version)
+    fi
+    install_xui_release "$TARGET_XUI_TAG"
 elif ! version_ge "$CUR_XUI" "$XUI_MIN_VERSION"; then
-    log_warn "Установлена 3x-ui ${CUR_XUI}, проекту нужна не ниже ${XUI_MIN_VERSION} — обновляю до ${XUI_VERSION}."
+    TARGET_XUI_TAG="$XUI_VERSION"
+    if [[ "$TARGET_XUI_TAG" == "latest" ]]; then
+        TARGET_XUI_TAG=$(resolve_latest_xui_version)
+    fi
+    log_warn "Установлена 3x-ui ${CUR_XUI}, проекту нужна не ниже ${XUI_MIN_VERSION} — обновляю до ${TARGET_XUI_TAG}."
     # Панель останавливается до копирования: SQLite в режиме WAL держит свежие записи в x-ui.db-wal.
     systemctl stop x-ui 2>/dev/null || true
     [[ -d /etc/x-ui ]] && log_info "Бэкап базы панели: $(backup_path /etc/x-ui "x-ui-db")"
-    install_xui_release "$XUI_VERSION"
+    install_xui_release "$TARGET_XUI_TAG"
 else
     log_info "3x-ui ${CUR_XUI} уже установлена — обновляю конфигурацию..."
 fi

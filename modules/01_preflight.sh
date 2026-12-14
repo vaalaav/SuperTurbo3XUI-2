@@ -28,7 +28,7 @@ command -v curl    >/dev/null 2>&1 || { apt_get update -qq && apt_get install -y
 command -v python3 >/dev/null 2>&1 || { apt_get update -qq && apt_get install -y -qq python3; }
 command -v openssl >/dev/null 2>&1 || { apt_get update -qq && apt_get install -y -qq openssl; }
 
-# Версия 3x-ui: по умолчанию проверенный релиз, переопределяется XUI_VERSION=vX.Y.Z или --xui-version.
+# Версия 3x-ui: по умолчанию последний релиз (latest), переопределяется XUI_VERSION=vX.Y.Z или --xui-version.
 XUI_VERSION="${XUI_VERSION:-$XUI_DEFAULT_VERSION}"
 validate_xui_version "$XUI_VERSION"
 

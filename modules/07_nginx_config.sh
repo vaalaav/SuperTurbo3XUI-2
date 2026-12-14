@@ -268,6 +268,8 @@ http {
             proxy_set_header Host \$host;
             proxy_set_header X-Real-IP \$remote_addr;
             proxy_set_header X-Forwarded-For \$remote_addr;
+            proxy_set_header X-Forwarded-Proto \$scheme;
+            proxy_intercept_errors off;
             access_log off;
             add_header Cache-Control "no-store, no-cache, must-revalidate";
             add_header X-Robots-Tag "noindex, nofollow, noarchive" always;

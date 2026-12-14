@@ -329,6 +329,7 @@ def merge_custom_into_base(base: dict, current: dict) -> dict:
 
 
 def build_happ_routing_uri(domain: str, geo_path: str = "", use_mirror: bool = False) -> str:
+    """Строит deep-link профиля маршрутизации для Happ (happ://)."""
     if use_mirror and geo_path:
         geoip_url = f"https://{domain}/{geo_path.strip('/')}/geoip.dat"
         geosite_url = f"https://{domain}/{geo_path.strip('/')}/geosite.dat"
@@ -387,8 +388,89 @@ def build_happ_routing_uri(domain: str, geo_path: str = "", use_mirror: bool = F
         ],
         "BlockIp": [],
     }
-    encoded = base64.b64encode(json.dumps(profile, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii")
+    encoded = base64.b64encode(json.dumps(profile, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode(
+        "ascii"
+    )
     return f"happ://routing/onadd/{encoded}"
+
+
+def build_incy_routing_uri() -> str:
+    """Строит deep-link профиля маршрутизации RoscomVPN для INCY (incy://)."""
+    profile = {
+        "Name": "RoscomVPN",
+        "GlobalProxy": "true",
+        "UseChunkFiles": "true",
+        "RemoteDns": "8.8.8.8",
+        "DomesticDns": "77.88.8.8",
+        "RemoteDNSType": "DoH",
+        "RemoteDNSDomain": "https://8.8.8.8/dns-query",
+        "RemoteDNSIP": "8.8.8.8",
+        "DomesticDNSType": "DoH",
+        "DomesticDNSDomain": "https://77.88.8.8/dns-query",
+        "DomesticDNSIP": "77.88.8.8",
+        "Geoipurl": "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geoip/release/geoip.dat",
+        "Geositeurl": "https://cdn.jsdelivr.net/gh/hydraponique/roscomvpn-geosite/release/geosite.dat",
+        "LastUpdated": "1797183064",
+        "DnsHosts": {
+            "lkfl2.nalog.ru": "213.24.64.175",
+            "lknpd.nalog.ru": "213.24.64.181",
+        },
+        "RouteOrder": "block-proxy-direct",
+        "DirectSites": [
+            "geosite:private",
+            "geosite:category-ru",
+            "geosite:whitelist",
+            "geosite:microsoft",
+            "geosite:apple",
+            "geosite:epicgames",
+            "geosite:riot",
+            "geosite:escapefromtarkov",
+            "geosite:steam",
+            "geosite:twitch",
+            "geosite:pinterest",
+            "geosite:faceit",
+        ],
+        "DirectIp": [
+            "geoip:private",
+            "geoip:direct",
+        ],
+        "ProxySites": [
+            "geosite:google-play",
+            "geosite:github",
+            "geosite:twitch-ads",
+            "geosite:youtube",
+            "geosite:telegram",
+        ],
+        "ProxyIp": [],
+        "BlockSites": [
+            "geosite:win-spy",
+            "geosite:torrent",
+            "geosite:category-ads",
+        ],
+        "BlockIp": [],
+        "DomainStrategy": "IPIfNonMatch",
+        "FakeDNS": "false",
+    }
+    payload = json.dumps(profile, ensure_ascii=False, separators=(",", ":")) + "\n"
+    encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    return f"incy://routing/onadd/{encoded}"
+
+
+def build_sub_json_rules() -> list[dict]:
+    """Правила маршрутизации для subJsonRules в JSON-подписке.
+
+    В отличие от профиля Happ/INCY (где указаны URL на набор runetfreedom), JSON-подписка
+    выполняется клиентским Xray со стандартными geoip.dat/geosite.dat, в которых нет
+    категории ru-available-only-inside — её наличие ломает старт Xray (пинг n/a).
+    """
+    return [
+        {"type": "field", "outboundTag": "direct", "ip": ["geoip:private", "geoip:ru"]},
+        {
+            "type": "field",
+            "outboundTag": "direct",
+            "domain": ["geosite:category-ru", "domain:ru", "domain:su", "domain:xn--p1ai"],
+        },
+    ]
 
 
 def verify_client_links(links: list, client_uuid: str, domain: str):
@@ -444,6 +526,8 @@ def cmd_setup_node(args):
         # В 3.11 роутинг Happ задаётся полем subRoutingRules (ключей subHappRouting/happRouting нет).
         settings["subRoutingRules"] = happ_uri
         settings["subEnableRouting"] = True
+        settings["subIncyRoutingRules"] = build_incy_routing_uri()
+        settings["subIncyEnableRouting"] = True
 
     api.update_settings(settings)
 
