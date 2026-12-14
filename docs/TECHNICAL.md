@@ -121,6 +121,10 @@ my3xui ssh add-key          # Добавить публичный ключ 2-г�
 my3xui ssh lock-password    # Отключить вход по паролю после проверки обоих устройств
 my3xui mask status          # Текущий портал маскировки, бренд и файлы
 my3xui mask set <шаблон>    # Переключить портал (cloud-storage|status-hub|dev-docs|saas-analytics|tech-journal|random|reverse-proxy)
+my3xui inbounds             # Статус стандартных инбаундов Reality/XHTTP и клиентов
+my3xui inbounds menu        # Интерактивное меню восстановления и пересоздания инбаундов
+my3xui inbounds recreate [all|missing|reality|xhttp] [-y] [--no-attach-clients]
+                            # Пересоздать инбаунды с ключами/путями из state.env и привязкой клиентов
 my3xui backup [путь]        # Архив с state.env, базой 3x-ui, ключами SSH и сертификатами
 my3xui run 07_nginx_config  # Перезапустить отдельный модуль
 my3xui self-update          # Обновить модули из GitHub

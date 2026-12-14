@@ -810,5 +810,284 @@ class WaitXrayRunningTest(unittest.TestCase):
         self.assertIn("bind failed", str(ctx.exception))
 
 
+class RecreateInboundsTest(unittest.TestCase):
+    """Пересоздание стандартных инбаундов (inbounds-status и recreate-inbounds) без потери клиентов."""
+
+    def _make_dummy_api(self, inbounds: list[dict], clients: list[dict], links_fn=None):
+        state = {
+            "inbounds": copy.deepcopy(inbounds),
+            "clients": copy.deepcopy(clients),
+            "next_id": max((ib["id"] for ib in inbounds), default=0) + 1,
+            "deleted_inbounds": [],
+            "added_inbounds": [],
+            "added_hosts": [],
+            "added_clients": [],
+            "bulk_attached": [],
+            "bulk_flow": [],
+            "restarted": 0,
+            "waited": 0,
+        }
+
+        class DummyApi:
+            def __init__(self, *_a: object) -> None:
+                pass
+
+            def login(self) -> None:
+                pass
+
+            def list_inbounds(self) -> list[dict]:
+                return copy.deepcopy(state["inbounds"])
+
+            def list_clients(self) -> list[dict]:
+                return copy.deepcopy(state["clients"])
+
+            def delete_inbound(self, inbound_id: int) -> None:
+                state["deleted_inbounds"].append(inbound_id)
+                state["inbounds"] = [ib for ib in state["inbounds"] if ib["id"] != inbound_id]
+
+            def add_inbound(self, payload: dict) -> dict:
+                ib = copy.deepcopy(payload)
+                ib["id"] = state["next_id"]
+                state["next_id"] += 1
+                state["inbounds"].append(ib)
+                state["added_inbounds"].append(ib)
+                return ib
+
+            def add_host_group(self, payload: dict) -> None:
+                state["added_hosts"].append(copy.deepcopy(payload))
+
+            def add_client(self, client: dict, inbound_ids: list[int]) -> None:
+                state["added_clients"].append((copy.deepcopy(client), list(inbound_ids)))
+
+            def bulk_attach_clients(self, emails: list[str], inbound_ids: list[int]) -> dict:
+                state["bulk_attached"].append((list(emails), list(inbound_ids)))
+                return {"success": True, "obj": {"attached": len(emails), "errors": []}}
+
+            def bulk_adjust_flow(self, emails: list[str], flow: str) -> dict:
+                state["bulk_flow"].append((list(emails), flow))
+                return {"success": True, "obj": {"adjusted": len(emails)}}
+
+            def restart_xray(self) -> None:
+                state["restarted"] += 1
+
+            def wait_xray_running(self) -> None:
+                state["waited"] += 1
+
+            def client_links(self, _email: str) -> list[str]:
+                if links_fn is not None:
+                    return links_fn(state["inbounds"])
+                tags = {ib.get("tag") for ib in state["inbounds"]}
+                out = []
+                if xui_api.REALITY_TAG in tags:
+                    out.append(GOOD_REALITY)
+                if xui_api.XHTTP_TAG in tags:
+                    out.append(GOOD_XHTTP)
+                return out
+
+        return DummyApi, state
+
+    def _recreate_args(self, target: str = "all", attach: str = "true", restore_audit: str = "true"):
+        return argparse.Namespace(
+            panel_port="41234",
+            panel_path="p",
+            panel_user="u",
+            panel_pass="pw",
+            domain=DOMAIN,
+            server_ip="203.0.113.10",
+            reality_priv="priv-key",
+            reality_pub="pub-key",
+            utls_fp="firefox",
+            xhttp_path="api/v2/xh",
+            client_uuid=UUID,
+            sub_id="subid",
+            short_id_1="11111111",
+            short_id_2="2222222222222222",
+            limit_ip="3",
+            target=target,
+            attach_clients=attach,
+            restore_audit_client=restore_audit,
+        )
+
+    def test_recreate_both_after_accidental_deletion_restores_inbounds_and_reattaches_vless_clients(self) -> None:
+        custom_ib = {
+            "id": 99,
+            "tag": "custom-wg",
+            "port": 51820,
+            "enable": True,
+            "remark": "WG",
+            "protocol": "wireguard",
+        }
+        clients = [
+            {"email": "audit_system", "uuid": UUID, "inboundIds": []},
+            {"email": "alice", "uuid": "22222222-2222-4222-8222-222222222222", "inboundIds": []},
+            {"email": "wg_only", "uuid": "", "inboundIds": [99]},
+        ]
+        dummy_cls, state = self._make_dummy_api([custom_ib], clients)
+        out = io.StringIO()
+        with (
+            mock.patch.object(xui_api, "XuiApiClient", dummy_cls),
+            mock.patch.object(xui_api, "detect_country_label", return_value="🇳🇱 Нидерланды"),
+            contextlib.redirect_stdout(out),
+        ):
+            xui_api.cmd_recreate_inbounds(self._recreate_args("all"))
+
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["recreated"], ["reality", "xhttp"])
+        self.assertEqual(res["attached_clients"], ["audit_system", "alice"])
+        self.assertFalse(res["audit_created"])
+        self.assertEqual(state["deleted_inbounds"], [])
+        self.assertIn(99, [ib["id"] for ib in state["inbounds"]])
+        added_tags = [ib["tag"] for ib in state["added_inbounds"]]
+        self.assertEqual(added_tags, [xui_api.REALITY_TAG, xui_api.XHTTP_TAG])
+        self.assertEqual(len(state["added_hosts"]), 2)
+        self.assertEqual(state["bulk_attached"], [(["audit_system", "alice"], [100, 101])])
+        self.assertEqual(state["bulk_flow"], [(["audit_system", "alice"], "xtls-rprx-vision")])
+        self.assertEqual(state["restarted"], 1)
+        self.assertEqual(state["waited"], 1)
+
+    def test_recreate_missing_only_recreates_deleted_inbound_and_preserves_existing(self) -> None:
+        existing_xhttp = {
+            "id": 2,
+            "tag": xui_api.XHTTP_TAG,
+            "port": xui_api.XHTTP_PORT,
+            "enable": True,
+            "remark": "🇳🇱 Нидерланды - XHTTP",
+            "protocol": "vless",
+        }
+        clients = [
+            {"email": "audit_system", "uuid": UUID, "inboundIds": [2]},
+            {"email": "bob", "uuid": "33333333-3333-4333-8333-333333333333", "inboundIds": [2]},
+        ]
+        dummy_cls, state = self._make_dummy_api([existing_xhttp], clients)
+        out = io.StringIO()
+        with (
+            mock.patch.object(xui_api, "XuiApiClient", dummy_cls),
+            mock.patch.object(xui_api, "detect_country_label", return_value="🇳🇱 Нидерланды"),
+            contextlib.redirect_stdout(out),
+        ):
+            xui_api.cmd_recreate_inbounds(self._recreate_args("missing"))
+
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["recreated"], ["reality"])
+        self.assertEqual(state["deleted_inbounds"], [])
+        self.assertEqual([ib["tag"] for ib in state["added_inbounds"]], [xui_api.REALITY_TAG])
+        self.assertEqual(state["bulk_attached"][0], (["audit_system", "bob"], [3]))
+        self.assertEqual(state["bulk_flow"], [(["audit_system", "bob"], "xtls-rprx-vision")])
+
+    def test_recreate_missing_is_noop_when_both_exist(self) -> None:
+        inbounds = [
+            {"id": 1, "tag": xui_api.REALITY_TAG, "port": 443, "enable": True},
+            {"id": 2, "tag": xui_api.XHTTP_TAG, "port": 11443, "enable": True},
+        ]
+        dummy_cls, state = self._make_dummy_api(inbounds, [])
+        out = io.StringIO()
+        with mock.patch.object(xui_api, "XuiApiClient", dummy_cls), contextlib.redirect_stdout(out):
+            xui_api.cmd_recreate_inbounds(self._recreate_args("missing"))
+
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["status"], "noop")
+        self.assertEqual(res["recreated"], [])
+        self.assertEqual(state["deleted_inbounds"], [])
+        self.assertEqual(state["added_inbounds"], [])
+        self.assertEqual(state["restarted"], 0)
+
+    def test_recreate_creates_audit_system_when_missing(self) -> None:
+        dummy_cls, state = self._make_dummy_api([], [])
+        out = io.StringIO()
+        with (
+            mock.patch.object(xui_api, "XuiApiClient", dummy_cls),
+            mock.patch.object(xui_api, "detect_country_label", return_value="🌐 Node"),
+            contextlib.redirect_stdout(out),
+        ):
+            xui_api.cmd_recreate_inbounds(self._recreate_args("all"))
+
+        res = json.loads(out.getvalue())
+        self.assertTrue(res["audit_created"])
+        self.assertEqual(len(state["added_clients"]), 1)
+        client, ib_ids = state["added_clients"][0]
+        self.assertEqual(client["email"], "audit_system")
+        self.assertEqual(client["id"], UUID)
+        self.assertEqual(client["limitIp"], 3)
+        self.assertEqual(ib_ids, [1, 2])
+
+    def test_recreate_respects_no_attach_clients(self) -> None:
+        clients = [
+            {"email": "audit_system", "uuid": UUID, "inboundIds": []},
+            {"email": "alice", "uuid": "22222222-2222-4222-8222-222222222222", "inboundIds": []},
+        ]
+        dummy_cls, state = self._make_dummy_api([], clients)
+        out = io.StringIO()
+        with (
+            mock.patch.object(xui_api, "XuiApiClient", dummy_cls),
+            mock.patch.object(xui_api, "detect_country_label", return_value="🌐 Node"),
+            contextlib.redirect_stdout(out),
+        ):
+            xui_api.cmd_recreate_inbounds(self._recreate_args("all", attach="false"))
+
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["attached_clients"], ["audit_system"])
+        self.assertEqual(state["bulk_attached"], [(["audit_system"], [1, 2])])
+
+    def test_recreate_xhttp_only_does_not_touch_reality(self) -> None:
+        inbounds = [
+            {"id": 1, "tag": xui_api.REALITY_TAG, "port": 443, "enable": True},
+            {"id": 2, "tag": xui_api.XHTTP_TAG, "port": 11443, "enable": True},
+        ]
+        clients = [
+            {"email": "audit_system", "uuid": UUID, "inboundIds": [1, 2]},
+            {"email": "alice", "uuid": "22222222-2222-4222-8222-222222222222", "inboundIds": [1, 2]},
+        ]
+        dummy_cls, state = self._make_dummy_api(inbounds, clients)
+        out = io.StringIO()
+        with (
+            mock.patch.object(xui_api, "XuiApiClient", dummy_cls),
+            mock.patch.object(xui_api, "detect_country_label", return_value="🌐 Node"),
+            contextlib.redirect_stdout(out),
+        ):
+            xui_api.cmd_recreate_inbounds(self._recreate_args("xhttp"))
+
+        self.assertEqual(state["deleted_inbounds"], [2])
+        self.assertEqual([ib["tag"] for ib in state["added_inbounds"]], [xui_api.XHTTP_TAG])
+        self.assertEqual(state["bulk_attached"][0], (["audit_system", "alice"], [3]))
+
+    def test_inbounds_status_reports_present_missing_and_detached_clients(self) -> None:
+        inbounds = [
+            {
+                "id": 2,
+                "tag": xui_api.XHTTP_TAG,
+                "port": 11443,
+                "enable": True,
+                "remark": "NL - XHTTP",
+                "protocol": "vless",
+            },
+            {"id": 9, "tag": "extra", "port": 20000, "enable": True, "remark": "Extra", "protocol": "trojan"},
+        ]
+        clients = [
+            {"email": "audit_system", "uuid": UUID, "inboundIds": [2]},
+            {"email": "detached_user", "uuid": "44444444-4444-4444-8444-444444444444", "inboundIds": []},
+        ]
+        dummy_cls, _state = self._make_dummy_api(inbounds, clients)
+        args = argparse.Namespace(panel_port="41234", panel_path="p", panel_user="u", panel_pass="pw")
+        out = io.StringIO()
+        with mock.patch.object(xui_api, "XuiApiClient", dummy_cls), contextlib.redirect_stdout(out):
+            xui_api.cmd_inbounds_status(args)
+
+        res = json.loads(out.getvalue())
+        self.assertFalse(res["reality"]["present"])
+        self.assertTrue(res["xhttp"]["present"])
+        self.assertEqual(len(res["other_inbounds"]), 1)
+        self.assertEqual(res["clients"]["total"], 2)
+        self.assertEqual(res["clients"]["detached"], 1)
+        self.assertTrue(res["clients"]["audit_system"]["exists"])
+        self.assertFalse(res["clients"]["audit_system"]["on_reality"])
+        self.assertTrue(res["clients"]["audit_system"]["on_xhttp"])
+
+    def test_verify_client_links_supports_single_transport(self) -> None:
+        xui_api.verify_client_links([GOOD_REALITY], UUID, DOMAIN, transports=("tcp",))
+        xui_api.verify_client_links([GOOD_XHTTP], UUID, DOMAIN, transports=("xhttp",))
+
+
 if __name__ == "__main__":
     unittest.main()
