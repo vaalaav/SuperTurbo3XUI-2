@@ -169,6 +169,16 @@ class XuiApiClient:
     def add_client(self, client: dict, inbound_ids: list):
         return self._req("POST", "/panel/api/clients/add", {"client": client, "inboundIds": inbound_ids})
 
+    def bulk_attach_clients(self, emails: list[str], inbound_ids: list[int]):
+        if not emails or not inbound_ids:
+            return {}
+        return self._req("POST", "/panel/api/clients/bulkAttach", {"emails": emails, "inboundIds": inbound_ids})
+
+    def bulk_adjust_flow(self, emails: list[str], flow: str):
+        if not emails or not flow:
+            return {}
+        return self._req("POST", "/panel/api/clients/bulkAdjust", {"emails": emails, "flow": flow})
+
     def add_host_group(self, payload: dict):
         res = self._req("POST", "/panel/api/hosts/add", payload)
         if not res.get("obj"):
@@ -484,8 +494,214 @@ def build_sub_json_rules() -> list[dict]:
     ]
 
 
-def verify_client_links(links: list, client_uuid: str, domain: str):
-    """Проверяет ссылки, которые панель реально отдаёт клиенту: оба транспорта на домене:443,
+REALITY_TAG = "inbound-reality-selfsteal"
+XHTTP_TAG = "inbound-xhttp-packetup"
+REALITY_PORT = 443
+XHTTP_PORT = 11443
+
+DEFAULT_SNIFFING = {
+    "enabled": True,
+    "destOverride": ["http", "tls", "quic"],
+    "metadataOnly": False,
+    "routeOnly": True,
+}
+
+
+def build_reality_inbound_payload(
+    loc: str,
+    domain: str,
+    reality_priv: str,
+    reality_pub: str,
+    utls_fp: str,
+    short_id_1: str,
+    short_id_2: str,
+) -> dict:
+    """Payload инбаунда VLESS + TCP/RAW + Reality (Self-Steal 443 -> Nginx 127.0.0.1:8443)."""
+    reality_settings = {
+        "clients": [],
+        "decryption": "none",
+        "fallbacks": [],
+    }
+    reality_stream = {
+        "network": "tcp",
+        "security": "reality",
+        "externalProxy": [],
+        "realitySettings": {
+            "show": False,
+            "xver": 1,
+            "dest": "127.0.0.1:8443",
+            "target": "127.0.0.1:8443",
+            "serverNames": [domain],
+            "privateKey": reality_priv,
+            "minClientVer": "",
+            "maxClientVer": "",
+            "maxTimediff": 0,
+            "mldsa65Seed": "",
+            "shortIds": [short_id_1, short_id_2],
+            "settings": {
+                "publicKey": reality_pub,
+                "fingerprint": utls_fp,
+                "serverName": domain,
+                "spiderX": "/",
+                "mldsa65Verify": "",
+            },
+        },
+        "tcpSettings": {
+            "acceptProxyProtocol": False,
+            "header": {"type": "none"},
+        },
+    }
+    return {
+        "up": 0,
+        "down": 0,
+        "total": 0,
+        "remark": f"{loc} - Reality",
+        "enable": True,
+        "expiryTime": 0,
+        "listen": "",
+        "port": REALITY_PORT,
+        "protocol": "vless",
+        "tag": REALITY_TAG,
+        "disableFlow": False,
+        "settings": json.dumps(reality_settings),
+        "streamSettings": json.dumps(reality_stream),
+        "sniffing": json.dumps(DEFAULT_SNIFFING),
+    }
+
+
+def build_xhttp_inbound_payload(loc: str, domain: str, xhttp_path: str) -> dict:
+    """Payload инбаунда VLESS + XHTTP Packet-UP за Nginx HTTP/2 (127.0.0.1:11443)."""
+    clean_path = xhttp_path.strip("/")
+    xhttp_settings_obj = {
+        "clients": [],
+        "decryption": "none",
+        "fallbacks": [],
+    }
+    xhttp_stream = {
+        "network": "xhttp",
+        "security": "none",
+        "externalProxy": [],
+        "xhttpSettings": {
+            "host": domain,
+            "path": f"/{clean_path}/",
+            "mode": "packet-up",
+            "noGRPCHeader": True,
+            "xPaddingBytes": "200-1500",
+            "xPaddingObfsMode": True,
+            "xPaddingKey": "sid",
+            "xPaddingPlacement": "cookie",
+            "xPaddingMethod": "tokenish",
+            "scMaxEachPostBytes": 1000000,
+            "scMinPostsIntervalMs": "10-50",
+            "xmux": {
+                "maxConnections": "3",
+                "cMaxReuseTimes": "64-128",
+                "hMaxRequestTimes": "600-900",
+                "hMaxReusableSecs": "600-1200",
+                "hKeepAlivePeriod": 0,
+            },
+        },
+    }
+    return {
+        "up": 0,
+        "down": 0,
+        "total": 0,
+        "remark": f"{loc} - XHTTP",
+        "enable": True,
+        "expiryTime": 0,
+        "listen": "127.0.0.1",
+        "port": XHTTP_PORT,
+        "protocol": "vless",
+        "tag": XHTTP_TAG,
+        "disableFlow": True,
+        "settings": json.dumps(xhttp_settings_obj),
+        "streamSettings": json.dumps(xhttp_stream),
+        "sniffing": json.dumps(DEFAULT_SNIFFING),
+    }
+
+
+def build_reality_host_group(inbound_id: int, loc: str, domain: str) -> dict:
+    return {
+        "inboundIds": [inbound_id],
+        "remark": f"{loc} - Reality",
+        "hosts": [domain],
+        "port": 443,
+        "security": "same",
+        "isDisabled": False,
+        "isHidden": False,
+    }
+
+
+def build_xhttp_host_group(inbound_id: int, loc: str, domain: str, utls_fp: str) -> dict:
+    return {
+        "inboundIds": [inbound_id],
+        "remark": f"{loc} - XHTTP",
+        "hosts": [domain],
+        "port": 443,
+        "security": "tls",
+        "sni": domain,
+        "fingerprint": utls_fp,
+        "alpn": ["h2", "http/1.1"],
+        "isDisabled": False,
+        "isHidden": False,
+    }
+
+
+def find_standard_inbounds(inbounds: list[dict]) -> tuple[list[dict], list[dict], list[dict]]:
+    """Делит инбаунды панели на стандартные (reality, xhttp) и прочие пользовательские."""
+    reality, xhttp, other = [], [], []
+    for ib in inbounds:
+        tag = ib.get("tag")
+        port = ib.get("port")
+        if tag == REALITY_TAG or port == REALITY_PORT:
+            reality.append(ib)
+        elif tag == XHTTP_TAG or port == XHTTP_PORT:
+            xhttp.append(ib)
+        else:
+            other.append(ib)
+    return reality, xhttp, other
+
+
+def select_clients_to_attach(
+    clients: list[dict],
+    old_target_ids: set[int],
+    surviving_std_ids: set[int],
+    attach_clients: bool = True,
+) -> tuple[bool, str, list[str]]:
+    """Определяет (audit_exists, audit_uuid, emails_to_attach) перед пересозданием инбаундов."""
+    audit_exists = False
+    audit_uuid = ""
+    emails: list[str] = []
+    seen: set[str] = set()
+    for c in clients:
+        email = (c.get("email") or "").strip()
+        if not email:
+            continue
+        key = email.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        c_inbounds = set(c.get("inboundIds") or [])
+        c_uuid = (c.get("uuid") or "").strip()
+        if email == "audit_system":
+            audit_exists = True
+            audit_uuid = c_uuid
+            emails.append(email)
+            continue
+        if not attach_clients:
+            continue
+        if (c_inbounds & old_target_ids) or (c_uuid and (not c_inbounds or bool(c_inbounds & surviving_std_ids))):
+            emails.append(email)
+    return audit_exists, audit_uuid, emails
+
+
+def verify_client_links(
+    links: list,
+    client_uuid: str,
+    domain: str,
+    transports: tuple[str, ...] = ("tcp", "xhttp"),
+):
+    """Проверяет ссылки, которые панель реально отдаёт клиенту: выбранные транспорты на домене:443,
     с нашим UUID; Reality — с flow Vision, XHTTP — через TLS и без flow."""
     found = {}
     for link in links:
@@ -497,14 +713,19 @@ def verify_client_links(links: list, client_uuid: str, domain: str):
         if not cond:
             raise RuntimeError(f"Проверка ссылок панели не пройдена: {msg}. Ссылки: {links}")
 
-    for transport, security in (("tcp", "reality"), ("xhttp", "tls")):
+    expected = (("tcp", "reality"), ("xhttp", "tls"))
+    for transport, security in expected:
+        if transport not in transports:
+            continue
         need(transport in found, f"нет ссылки type={transport}")
         u, q = found[transport]
         need(u.username == client_uuid, f"{transport}: UUID {u.username} вместо {client_uuid}")
         need((u.hostname, u.port) == (domain.lower(), 443), f"{transport}: адрес {u.hostname}:{u.port} вместо {domain}:443")
         need(q.get("security") == security, f"{transport}: security={q.get('security')} вместо {security}")
-    need(found["tcp"][1].get("flow") == "xtls-rprx-vision", "reality: нет flow xtls-rprx-vision")
-    need("flow" not in found["xhttp"][1], "xhttp: в ссылке есть flow")
+    if "tcp" in transports:
+        need(found["tcp"][1].get("flow") == "xtls-rprx-vision", "reality: нет flow xtls-rprx-vision")
+    if "xhttp" in transports:
+        need("flow" not in found["xhttp"][1], "xhttp: в ссылке есть flow")
 
 
 def cmd_setup_node(args):
@@ -555,7 +776,7 @@ def cmd_setup_node(args):
 
     existing = api.list_inbounds()
     for ib in existing:
-        if ib.get("tag") in ("inbound-reality-selfsteal", "inbound-xhttp-packetup") or ib.get("port") in (443, 11443):
+        if ib.get("tag") in (REALITY_TAG, XHTTP_TAG) or ib.get("port") in (REALITY_PORT, XHTTP_PORT):
             api.delete_inbound(ib["id"])
 
     loc = detect_country_label(args.server_ip)
@@ -564,131 +785,25 @@ def cmd_setup_node(args):
     short_id_1 = args.short_id_1 or secrets.token_hex(4)
     short_id_2 = args.short_id_2 or secrets.token_hex(8)
 
-    # Инбаунд #1: VLESS + TCP/RAW + Reality (Self-Steal на 443 -> Nginx 127.0.0.1:8443)
-    reality_settings = {
-        "clients": [],
-        "decryption": "none",
-        "fallbacks": [],
-    }
-    reality_stream = {
-        "network": "tcp",
-        "security": "reality",
-        "externalProxy": [],
-        "realitySettings": {
-            "show": False,
-            "xver": 1,
-            "dest": "127.0.0.1:8443",
-            "target": "127.0.0.1:8443",
-            "serverNames": [args.domain],
-            "privateKey": args.reality_priv,
-            "minClientVer": "",
-            "maxClientVer": "",
-            "maxTimediff": 0,
-            "mldsa65Seed": "",
-            "shortIds": [short_id_1, short_id_2],
-            "settings": {
-                "publicKey": args.reality_pub,
-                "fingerprint": args.utls_fp,
-                "serverName": args.domain,
-                "spiderX": "/",
-                "mldsa65Verify": "",
-            },
-        },
-        "tcpSettings": {
-            "acceptProxyProtocol": False,
-            "header": {"type": "none"},
-        },
-    }
-    sniffing = {
-        "enabled": True,
-        "destOverride": ["http", "tls", "quic"],
-        "metadataOnly": False,
-        "routeOnly": True,
-    }
-
     api.add_inbound(
-        {
-            "up": 0,
-            "down": 0,
-            "total": 0,
-            "remark": f"{loc} - Reality",
-            "enable": True,
-            "expiryTime": 0,
-            "listen": "",
-            "port": 443,
-            "protocol": "vless",
-            "tag": "inbound-reality-selfsteal",
-            "disableFlow": False,
-            "settings": json.dumps(reality_settings),
-            "streamSettings": json.dumps(reality_stream),
-            "sniffing": json.dumps(sniffing),
-        }
+        build_reality_inbound_payload(
+            loc=loc,
+            domain=args.domain,
+            reality_priv=args.reality_priv,
+            reality_pub=args.reality_pub,
+            utls_fp=args.utls_fp,
+            short_id_1=short_id_1,
+            short_id_2=short_id_2,
+        )
     )
-
-    # Инбаунд #2: VLESS + XHTTP Packet-UP за Nginx HTTP/2 (127.0.0.1:11443)
-    xhttp_settings_obj = {
-        "clients": [],
-        "decryption": "none",
-        "fallbacks": [],
-    }
-    xhttp_stream = {
-        "network": "xhttp",
-        "security": "none",
-        "externalProxy": [],
-        "xhttpSettings": {
-            "host": args.domain,
-            "path": f"/{args.xhttp_path}/",
-            "mode": "packet-up",
-            "noGRPCHeader": True,
-            "xPaddingBytes": "200-1500",
-            "xPaddingObfsMode": True,
-            "xPaddingKey": "sid",
-            "xPaddingPlacement": "cookie",
-            "xPaddingMethod": "tokenish",
-            "scMaxEachPostBytes": 1000000,
-            "scMinPostsIntervalMs": "10-50",
-            "xmux": {
-                "maxConnections": "3",
-                "cMaxReuseTimes": "64-128",
-                "hMaxRequestTimes": "600-900",
-                "hMaxReusableSecs": "600-1200",
-                "hKeepAlivePeriod": 0
-            }
-        },
-    }
-
-    api.add_inbound(
-        {
-            "up": 0,
-            "down": 0,
-            "total": 0,
-            "remark": f"{loc} - XHTTP",
-            "enable": True,
-            "expiryTime": 0,
-            "listen": "127.0.0.1",
-            "port": 11443,
-            "protocol": "vless",
-            "tag": "inbound-xhttp-packetup",
-            "disableFlow": True,
-            "settings": json.dumps(xhttp_settings_obj),
-            "streamSettings": json.dumps(xhttp_stream),
-            "sniffing": json.dumps(sniffing),
-        }
-    )
+    api.add_inbound(build_xhttp_inbound_payload(loc=loc, domain=args.domain, xhttp_path=args.xhttp_path))
 
     ibs = {i.get("tag"): i["id"] for i in api.list_inbounds()}
-    rid, xid = ibs["inbound-reality-selfsteal"], ibs["inbound-xhttp-packetup"]
+    rid, xid = ibs[REALITY_TAG], ibs[XHTTP_TAG]
     # Хосты задают публичный адрес в ссылках и подписке. Без них XHTTP рекламируется
     # как loopback-порт 11443 без TLS. В 3.11 адреса передаются массивом hosts, alpn — массивом.
-    api.add_host_group({
-        "inboundIds": [rid], "remark": f"{loc} - Reality", "hosts": [args.domain],
-        "port": 443, "security": "same", "isDisabled": False, "isHidden": False,
-    })
-    api.add_host_group({
-        "inboundIds": [xid], "remark": f"{loc} - XHTTP", "hosts": [args.domain],
-        "port": 443, "security": "tls", "sni": args.domain, "fingerprint": args.utls_fp,
-        "alpn": ["h2", "http/1.1"], "isDisabled": False, "isHidden": False,
-    })
+    api.add_host_group(build_reality_host_group(rid, loc, args.domain))
+    api.add_host_group(build_xhttp_host_group(xid, loc, args.domain, args.utls_fp))
     # UUID клиента VLESS передаётся в поле id; неизвестное поле uuid панель отбрасывает и генерирует свой.
     limit_ip = max(0, int(getattr(args, "limit_ip", "") or 0))
     api.add_client({
@@ -803,6 +918,244 @@ def cmd_client_links(args):
     print("\n".join(links))
 
 
+def _brief_inbound(ib: dict) -> dict:
+    return {
+        "id": ib.get("id"),
+        "tag": ib.get("tag", ""),
+        "port": ib.get("port"),
+        "enable": bool(ib.get("enable")),
+        "remark": ib.get("remark", ""),
+        "protocol": ib.get("protocol", ""),
+    }
+
+
+def cmd_inbounds_status(args):
+    """Возвращает JSON-сводку состояния стандартных инбаундов и клиентов в панели."""
+    api = XuiApiClient(args.panel_port, args.panel_path, args.panel_user, args.panel_pass)
+    api.login()
+    inbounds = api.list_inbounds()
+    clients = api.list_clients()
+    reality_ibs, xhttp_ibs, other_ibs = find_standard_inbounds(inbounds)
+    reality_ids = {ib["id"] for ib in reality_ibs if "id" in ib}
+    xhttp_ids = {ib["id"] for ib in xhttp_ibs if "id" in ib}
+
+    detached = 0
+    audit_exists = False
+    audit_on_reality = False
+    audit_on_xhttp = False
+    for c in clients:
+        c_inbounds = set(c.get("inboundIds") or [])
+        if not c_inbounds:
+            detached += 1
+        if c.get("email") == "audit_system":
+            audit_exists = True
+            audit_on_reality = bool(c_inbounds & reality_ids)
+            audit_on_xhttp = bool(c_inbounds & xhttp_ids)
+
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "reality": {
+                    "present": bool(reality_ibs),
+                    "inbounds": [_brief_inbound(ib) for ib in reality_ibs],
+                },
+                "xhttp": {
+                    "present": bool(xhttp_ibs),
+                    "inbounds": [_brief_inbound(ib) for ib in xhttp_ibs],
+                },
+                "other_inbounds": [_brief_inbound(ib) for ib in other_ibs],
+                "clients": {
+                    "total": len(clients),
+                    "detached": detached,
+                    "audit_system": {
+                        "exists": audit_exists,
+                        "on_reality": audit_on_reality,
+                        "on_xhttp": audit_on_xhttp,
+                    },
+                },
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def cmd_recreate_inbounds(args):
+    """Пересоздаёт стандартные инбаунды (Reality и/или XHTTP) и их хост-группы,
+    не затрагивая настройки панели, шаблон Xray и пользовательские инбаунды.
+    При attach_clients=true привязывает существующих VLESS-клиентов к пересозданным инбаундам."""
+    api = XuiApiClient(args.panel_port, args.panel_path, args.panel_user, args.panel_pass)
+    api.login()
+
+    existing_inbounds = api.list_inbounds()
+    existing_clients = api.list_clients()
+    cur_reality, cur_xhttp, _ = find_standard_inbounds(existing_inbounds)
+
+    target = args.target
+    if target == "all":
+        targets = ["reality", "xhttp"]
+    elif target == "reality":
+        targets = ["reality"]
+    elif target == "xhttp":
+        targets = ["xhttp"]
+    elif target == "missing":
+        targets = []
+        if not cur_reality:
+            targets.append("reality")
+        if not cur_xhttp:
+            targets.append("xhttp")
+        if not targets:
+            print(
+                json.dumps(
+                    {
+                        "status": "noop",
+                        "recreated": [],
+                        "attached_clients": [],
+                        "audit_created": False,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
+    else:
+        raise RuntimeError(f"Неизвестная цель пересоздания инбаундов: {target}")
+
+    if not args.domain:
+        raise RuntimeError("Не задан --domain для пересоздания инбаундов.")
+    utls_fp = args.utls_fp or "firefox"
+    if "reality" in targets:
+        for req_name, req_val in (
+            ("--reality-priv", args.reality_priv),
+            ("--reality-pub", args.reality_pub),
+            ("--short-id-1", args.short_id_1),
+            ("--short-id-2", args.short_id_2),
+        ):
+            if not req_val:
+                raise RuntimeError(f"Для пересоздания Reality не задан параметр {req_name}.")
+    if "xhttp" in targets and not args.xhttp_path:
+        raise RuntimeError("Для пересоздания XHTTP не задан параметр --xhttp-path.")
+
+    old_target_ids: set[int] = set()
+    surviving_std_ids: set[int] = set()
+    if "reality" in targets:
+        old_target_ids.update(ib["id"] for ib in cur_reality if "id" in ib)
+    else:
+        surviving_std_ids.update(ib["id"] for ib in cur_reality if "id" in ib)
+    if "xhttp" in targets:
+        old_target_ids.update(ib["id"] for ib in cur_xhttp if "id" in ib)
+    else:
+        surviving_std_ids.update(ib["id"] for ib in cur_xhttp if "id" in ib)
+
+    attach_clients = args.attach_clients != "false"
+    restore_audit = args.restore_audit_client != "false"
+    audit_exists, audit_uuid, emails_to_attach = select_clients_to_attach(
+        existing_clients,
+        old_target_ids=old_target_ids,
+        surviving_std_ids=surviving_std_ids,
+        attach_clients=attach_clients,
+    )
+
+    # Удаляем старые целевые инбаунды (в 3x-ui 3.11+ это отвязывает клиентов и удаляет хост-группы).
+    if "reality" in targets:
+        for ib in cur_reality:
+            api.delete_inbound(ib["id"])
+    if "xhttp" in targets:
+        for ib in cur_xhttp:
+            api.delete_inbound(ib["id"])
+
+    loc = detect_country_label(args.server_ip) if args.server_ip else "🌐 Node"
+
+    if "reality" in targets:
+        api.add_inbound(
+            build_reality_inbound_payload(
+                loc=loc,
+                domain=args.domain,
+                reality_priv=args.reality_priv,
+                reality_pub=args.reality_pub,
+                utls_fp=utls_fp,
+                short_id_1=args.short_id_1,
+                short_id_2=args.short_id_2,
+            )
+        )
+    if "xhttp" in targets:
+        api.add_inbound(build_xhttp_inbound_payload(loc=loc, domain=args.domain, xhttp_path=args.xhttp_path))
+
+    ibs = {i.get("tag"): i["id"] for i in api.list_inbounds()}
+    recreated_ids: list[int] = []
+    if "reality" in targets:
+        rid = ibs[REALITY_TAG]
+        api.add_host_group(build_reality_host_group(rid, loc, args.domain))
+        recreated_ids.append(rid)
+    if "xhttp" in targets:
+        xid = ibs[XHTTP_TAG]
+        api.add_host_group(build_xhttp_host_group(xid, loc, args.domain, utls_fp))
+        recreated_ids.append(xid)
+
+    all_std_ids = [ibs[t] for t in (REALITY_TAG, XHTTP_TAG) if t in ibs]
+    audit_created = False
+    attach_errors: list[str] = []
+
+    if not audit_exists and restore_audit and all_std_ids:
+        client_uuid = args.client_uuid or str(uuid.uuid4())
+        sub_id = args.sub_id or secrets.token_hex(8)
+        limit_ip = max(0, int(getattr(args, "limit_ip", "") or 0))
+        api.add_client(
+            {
+                "email": "audit_system",
+                "id": client_uuid,
+                "flow": "xtls-rprx-vision",
+                "subId": sub_id,
+                "limitIp": limit_ip,
+                "totalGB": 0,
+                "expiryTime": 0,
+                "enable": True,
+                "tgId": 0,
+                "comment": "System audit client",
+                "reset": 0,
+            },
+            all_std_ids,
+        )
+        audit_created = True
+        audit_uuid = client_uuid
+
+    if emails_to_attach and recreated_ids:
+        res_attach = api.bulk_attach_clients(emails_to_attach, recreated_ids)
+        if isinstance(res_attach, dict) and isinstance(res_attach.get("obj"), dict):
+            attach_errors.extend(str(e) for e in (res_attach["obj"].get("errors") or []))
+        # Если audit_system уже существовал, убедимся, что он привязан ко всем присутствующим стандартным инбаундам.
+        if audit_exists and surviving_std_ids:
+            api.bulk_attach_clients(["audit_system"], sorted(surviving_std_ids))
+            if REALITY_TAG in ibs and "reality" not in targets:
+                api.bulk_adjust_flow(["audit_system"], "xtls-rprx-vision")
+        if "reality" in targets:
+            # После удаления Reality инбаунда flow_override клиента исчезает; восстанавливаем Vision на Reality.
+            # На XHTTP (disableFlow=true) bulkAdjust пропускает flow автоматически.
+            api.bulk_adjust_flow(emails_to_attach, "xtls-rprx-vision")
+
+    api.restart_xray()
+    api.wait_xray_running()
+
+    expected_transports = tuple(
+        tr for tag, tr in ((REALITY_TAG, "tcp"), (XHTTP_TAG, "xhttp")) if tag in ibs
+    )
+    if (audit_exists or audit_created) and expected_transports and audit_uuid:
+        verify_client_links(api.client_links("audit_system"), audit_uuid, args.domain, transports=expected_transports)
+
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "recreated": targets,
+                "location": loc,
+                "attached_clients": emails_to_attach,
+                "audit_created": audit_created,
+                "attach_errors": attach_errors,
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -831,6 +1184,22 @@ def main():
         p4.add_argument(f"--{name}", default="")
     p4.add_argument("--email", default="audit_system")
 
+    p5 = sub.add_parser("inbounds-status")
+    for name in ("panel-port", "panel-path", "panel-user", "panel-pass"):
+        p5.add_argument(f"--{name}", default="")
+
+    p6 = sub.add_parser("recreate-inbounds")
+    for name in (
+        "panel-port", "panel-path", "panel-user", "panel-pass",
+        "domain", "server-ip", "reality-priv", "reality-pub",
+        "utls-fp", "xhttp-path", "client-uuid", "sub-id",
+        "short-id-1", "short-id-2", "limit-ip",
+    ):
+        p6.add_argument(f"--{name}", default="")
+    p6.add_argument("--target", choices=("all", "missing", "reality", "xhttp"), default="all")
+    p6.add_argument("--attach-clients", choices=("true", "false"), default="true")
+    p6.add_argument("--restore-audit-client", choices=("true", "false"), default="true")
+
     args = parser.parse_args()
     if args.cmd == "client-links":
         cmd_client_links(args)
@@ -840,6 +1209,10 @@ def main():
         cmd_configure_ai(args)
     elif args.cmd == "update-geo":
         cmd_update_geo(args)
+    elif args.cmd == "inbounds-status":
+        cmd_inbounds_status(args)
+    elif args.cmd == "recreate-inbounds":
+        cmd_recreate_inbounds(args)
 
 
 if __name__ == "__main__":

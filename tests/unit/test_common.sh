@@ -99,9 +99,9 @@ offenders=$(awk '
     /lib\/xui_api\.py/ { inside = 1 }
     inside && /^[[:space:]]+--[a-z0-9-]+ "/ { print FILENAME ":" FNR ": " $0 }
     inside && !/\\$/ { inside = 0 }
-' "$REPO"/modules/05_install_3xui.sh "$REPO"/modules/06_ai_routing.sh)
-calls=$(grep -c 'lib/xui_api.py' "$REPO"/modules/05_install_3xui.sh "$REPO"/modules/06_ai_routing.sh | awk -F: '{s += $2} END {print s}')
-check     "найдены оба вызова xui_api.py (контроль, что проверка что-то смотрит)" test "$calls" -ge 2
+' "$REPO"/modules/05_install_3xui.sh "$REPO"/modules/06_ai_routing.sh "$REPO"/cli/my3xui)
+calls=$(grep -c 'lib/xui_api.py' "$REPO"/modules/05_install_3xui.sh "$REPO"/modules/06_ai_routing.sh "$REPO"/cli/my3xui | awk -F: '{s += $2} END {print s}')
+check     "найдены вызовы xui_api.py (контроль, что проверка что-то смотрит)" test "$calls" -ge 4
 check     "нет формы «--опция \"значение\"»" test -z "$offenders"
 [[ -z "$offenders" ]] || echo "$offenders"
 
@@ -410,6 +410,140 @@ env PATH="$MOCK_BIN:$PATH" STATE_DIR="$INST_STATE_DIR" STATE_FILE="$INST_STATE_F
     BACKUP_ROOT="$INST_TMP/backups" LOG_FILE="$INST_TMP/log" INST_TRACE="$INST_TRACE" \
     bash "$INST_TMP/install.sh" --only 02_system_tuning >/dev/null
 check "--only не сбрасывает last_module завершённой установки" test "$(cat "$INST_PROGRESS_FILE")" == "08_cli_and_audit"
+
+echo "my3xui inbounds (статус, пересоздание и откат базы при ошибке)"
+INB_TMP="$TMP/inb_test"
+mkdir -p "$INB_TMP/install/lib" "$INB_TMP/etc_xui" "$INB_TMP/state" "$INB_TMP/backups" "$INB_TMP/bin"
+cp "${REPO}/lib/common.sh" "$INB_TMP/install/lib/common.sh"
+INB_LOG="$INB_TMP/xui_api.log"
+: > "$INB_LOG"
+
+cat <<'EOF' > "$INB_TMP/install/lib/xui_api.py"
+#!/usr/bin/env python3
+import json
+import os
+import sys
+
+with open(os.environ["INB_LOG"], "a", encoding="utf-8") as f:
+    f.write(" ".join(sys.argv[1:]) + "\n")
+
+cmd = sys.argv[1]
+if cmd == "inbounds-status":
+    print(json.dumps({
+        "status": "ok",
+        "reality": {"present": False, "inbounds": []},
+        "xhttp": {"present": True, "inbounds": [{"id": 2, "tag": "inbound-xhttp-packetup", "port": 11443, "enable": True, "remark": "NL - XHTTP"}]},
+        "other_inbounds": [],
+        "clients": {"total": 2, "detached": 1, "audit_system": {"exists": True, "on_reality": False, "on_xhttp": True}},
+    }))
+elif cmd == "recreate-inbounds":
+    if os.environ.get("MOCK_INB_FAIL") == "true":
+        with open(os.environ["XUI_DB_DIR"] + "/x-ui.db", "w", encoding="utf-8") as f:
+            f.write("CORRUPTED")
+        print("Xray не запустился после применения конфигурации", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps({
+        "status": "ok",
+        "recreated": ["reality"],
+        "location": "NL",
+        "attached_clients": ["audit_system", "alice"],
+        "audit_created": False,
+        "attach_errors": [],
+    }))
+elif cmd == "client-links":
+    print("vless://11111111-2222-4333-8444-555555555555@node.example.com:443?type=tcp&security=reality#r")
+    print("vless://11111111-2222-4333-8444-555555555555@node.example.com:443?type=xhttp&security=tls#x")
+EOF
+chmod +x "$INB_TMP/install/lib/xui_api.py"
+
+cat <<'EOF' > "$INB_TMP/bin/curl"
+#!/usr/bin/env bash
+printf '200'
+EOF
+cat <<'EOF' > "$INB_TMP/bin/systemctl"
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$INB_TMP/bin/curl" "$INB_TMP/bin/systemctl"
+
+INB_STATE="$INB_TMP/state/state.env"
+cat <<'EOF' > "$INB_STATE"
+DOMAIN=node.example.com
+SERVER_IP=203.0.113.10
+PANEL_PORT=41234
+PANEL_PATH=panelpath
+PANEL_USER=admin
+PANEL_PASS=-Pass123
+XUI_API_TOKEN=tok-valid
+REALITY_PRIV=-PrivKey
+REALITY_PUB=PubKey123
+SHORT_ID_1=11111111
+SHORT_ID_2=2222222222222222
+UTLS_FP=firefox
+XHTTP_PATH=api/v2/xh
+CLIENT_UUID=11111111-2222-4333-8444-555555555555
+SUB_ID=sub1234567890abc
+ENABLE_IP_LIMIT=true
+CLIENT_IP_LIMIT=3
+EOF
+
+INB_INFO="$INB_TMP/vps-credentials.txt"
+cat <<'EOF' > "$INB_INFO"
+=== 3x-ui Node Credentials ===
+Reality PBK: OldPub
+Reality SID: 00000000
+
+=== VLESS Links (audit_system) ===
+[Reality]
+(нет — возьмите из подписки)
+
+[XHTTP]
+old-xhttp
+EOF
+
+printf 'ORIGINAL-DB' > "$INB_TMP/etc_xui/x-ui.db"
+
+INB_CLI="$INB_TMP/my3xui"
+sed -e 's|^\[\[ \$EUID -eq 0 \]\].*|true|' \
+    -e "s|^STATE_FILE=.*|STATE_FILE=\"${INB_STATE}\"|" \
+    -e "s|^INSTALL_DIR=.*|INSTALL_DIR=\"${INB_TMP}/install\"|" \
+    "${REPO}/cli/my3xui" > "$INB_CLI"
+chmod +x "$INB_CLI"
+
+run_inb_cli() {
+    env PATH="$INB_TMP/bin:$PATH" STATE_DIR="$INB_TMP/state" STATE_FILE="$INB_STATE" \
+        BACKUP_ROOT="$INB_TMP/backups" LOG_FILE="$INB_TMP/log" \
+        XUI_DB_DIR="$INB_TMP/etc_xui" INFO_FILE="$INB_INFO" INB_LOG="$INB_LOG" \
+        "$INB_CLI" "$@"
+}
+
+inb_st=$(run_inb_cli inbounds status)
+check "inbounds status показывает отсутствующий Reality" grep -q "Reality (443): ОТСУТСТВУЕТ" <<<"$inb_st"
+check "inbounds status показывает работающий XHTTP" grep -q "NL - XHTTP" <<<"$inb_st"
+check "inbounds status показывает отвязанных клиентов" grep -q "без инбаундов: 1" <<<"$inb_st"
+
+: > "$INB_LOG"
+printf 'n\n' | run_inb_cli inbounds recreate all >/dev/null
+check_not "отмена подтверждения не вызывает recreate-inbounds" grep -q "recreate-inbounds" "$INB_LOG"
+
+: > "$INB_LOG"
+inb_rec=$(run_inb_cli inbounds recreate missing -y)
+check "inbounds recreate missing вызывает recreate-inbounds с --target=missing" \
+    grep -q -- "recreate-inbounds.*--target=missing" "$INB_LOG"
+check "inbounds recreate передаёт --reality-priv=-PrivKey в форме с =" \
+    grep -q -- "--reality-priv=-PrivKey" "$INB_LOG"
+check "inbounds recreate сообщает о пересоздании и привязке клиентов" \
+    grep -q "Привязано существующих клиентов: 2" <<<"$inb_rec"
+check "inbounds recreate обновляет ссылку Reality в vps-credentials.txt" \
+    grep -q "type=tcp&security=reality" "$INB_INFO"
+
+check_not "inbounds recreate возвращает ошибку при сбое API" \
+    env MOCK_INB_FAIL=true PATH="$INB_TMP/bin:$PATH" STATE_DIR="$INB_TMP/state" STATE_FILE="$INB_STATE" \
+        BACKUP_ROOT="$INB_TMP/backups" LOG_FILE="$INB_TMP/log" \
+        XUI_DB_DIR="$INB_TMP/etc_xui" INFO_FILE="$INB_INFO" INB_LOG="$INB_LOG" \
+        "$INB_CLI" inbounds recreate all -y >/dev/null 2>&1
+check "при сбое recreate-inbounds база x-ui.db откатывается из снимка" \
+    test "$(cat "$INB_TMP/etc_xui/x-ui.db")" == "ORIGINAL-DB"
 
 echo "итого: ${pass} ok, ${fail} FAIL"
 [[ $fail -eq 0 ]]

@@ -32,7 +32,7 @@ st() { systemctl is-active --quiet "$1" && echo -e "${G}ON${N}" || echo -e "${R}
 echo -e "\n${C}------------------------------------------------${N}"
 echo -e " ${B}Node:${N} ${DOMAIN} (${SERVER_IP})"
 echo -e " ${B}Svc:${N}  x-ui:$(st x-ui) nginx:$(st nginx) f2b:$(st fail2ban)"
-echo -e " ${B}CLI:${N}  ${C}my3xui${N} (info|creds|audit|ssh|security)"
+echo -e " ${B}CLI:${N}  ${C}my3xui${N} (info|creds|audit|ssh|security|inbounds)"
 echo -e "${C}------------------------------------------------${N}\n"
 EOF
 chmod +x /etc/update-motd.d/99-my3xui
