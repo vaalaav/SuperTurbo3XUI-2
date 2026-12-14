@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  schedule:
+    # Регулярный прогон e2e для раннего обнаружения несовместимости новых релизов 3x-ui (режим latest).
+    - cron: '0 4 * * 1,4'
   workflow_dispatch:
 
 permissions:

@@ -174,6 +174,35 @@ resolve_latest_xui_version() {
     printf '%s\n' "$tag"
 }
 
+# Определяет действие модуля 05 для установленной версии $1 и запрошенной $2 (latest или vX.Y.Z):
+#   install   — 3x-ui не установлена
+#   upgrade   — установленная версия ниже XUI_MIN_VERSION или ниже явно запрошенного тега vX.Y.Z
+#   downgrade — установленная версия новее явно запрошенного тега vX.Y.Z (понижение не выполняется)
+#   keep      — 3x-ui >= XUI_MIN_VERSION и обновление не требуется (latest или совпадение версий)
+xui_install_action() {
+    local cur="${1#v}" req="$2"
+    if [[ -z "$cur" ]]; then
+        echo "install"
+        return 0
+    fi
+    if ! version_ge "$cur" "$XUI_MIN_VERSION"; then
+        echo "upgrade"
+        return 0
+    fi
+    if [[ "$req" == "latest" ]]; then
+        echo "keep"
+        return 0
+    fi
+    local req_clean="${req#v}"
+    if [[ "$cur" == "$req_clean" ]]; then
+        echo "keep"
+    elif version_ge "$req_clean" "$cur"; then
+        echo "upgrade"
+    else
+        echo "downgrade"
+    fi
+}
+
 # Код ответа панели на запрос с токеном: 200 — токен рабочий, 401 — отклонён, 000 — панель недоступна.
 xui_token_http_code() {
     curl -s -o /dev/null -w '%{http_code}' --max-time 10 \

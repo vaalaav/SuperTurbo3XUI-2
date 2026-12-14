@@ -747,6 +747,39 @@ class SubscriptionSettingsTest(unittest.TestCase):
         self.assertEqual(api.updated["subJsonRules"], "")
         self.assertEqual(api.updated["subRoutingRules"], "")
         self.assertEqual(api.updated["subIncyRoutingRules"], "")
+        self.assertNotIn("subRateLimitEnable", api.updated)
+
+    def test_apply_subscription_settings_enables_sub_rate_limit_on_312_plus(self) -> None:
+        class DummyApi:
+            def __init__(self, current: dict) -> None:
+                self.current = current
+                self.updated: dict | None = None
+
+            def get_settings(self) -> dict:
+                return dict(self.current)
+
+            def update_settings(self, settings_obj: dict) -> None:
+                self.updated = dict(settings_obj)
+
+        api_default = DummyApi({"subJsonPath": "/subjson/", "subRateLimitEnable": False, "subRateLimit": 0})
+        xui_v311_post.apply_subscription_settings(
+            api_default,
+            {"DOMAIN": DOMAIN, "ENABLE_HAPP": "false"},
+            state_path=None,
+        )
+        assert api_default.updated is not None
+        self.assertTrue(api_default.updated["subRateLimitEnable"])
+        self.assertEqual(api_default.updated["subRateLimit"], 60)
+
+        api_custom = DummyApi({"subJsonPath": "/subjson/", "subRateLimitEnable": False, "subRateLimit": 120})
+        xui_v311_post.apply_subscription_settings(
+            api_custom,
+            {"DOMAIN": DOMAIN, "ENABLE_HAPP": "false"},
+            state_path=None,
+        )
+        assert api_custom.updated is not None
+        self.assertTrue(api_custom.updated["subRateLimitEnable"])
+        self.assertEqual(api_custom.updated["subRateLimit"], 120)
 
 
 class WaitXrayRunningTest(unittest.TestCase):
