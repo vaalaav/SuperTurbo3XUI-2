@@ -10,6 +10,11 @@ INSTALL_DIR="@BASE_DIR@"   # модуль 08 подставляет катало
 [[ "$INSTALL_DIR" == @* ]] && INSTALL_DIR="/opt/3xui-node"   # запуск из репозитория без установки
 INFO_FILE="${INFO_FILE:-/root/vps-credentials.txt}"
 XUI_DB_DIR="${XUI_DB_DIR:-/etc/x-ui}"
+PSIPHON_ENV_FILE="${PSIPHON_ENV_FILE:-/etc/default/vps-psiphon}"
+PSIPHON_GEMINI_CHECK="${PSIPHON_GEMINI_CHECK:-/usr/local/sbin/vps-psiphon-gemini-check}"
+PSIPHON_INSTALL_LOG="${PSIPHON_INSTALL_LOG:-/var/log/3xui-node-psiphon-install.log}"
+PSIPHON_KNOWN_REGIONS="AT AU BE BR CA CH CZ DE DK ES FR GB ID IE IN IT JP NL NO PL RS SE SG US"
+PSIPHON_DENY_DEFAULT="RU BY IR SY CU KP CN VE"
 
 [[ $EUID -eq 0 ]] || { echo -e "${RED}Запустите от root: sudo my3xui${NC}"; exit 1; }
 # shellcheck disable=SC1090
@@ -498,10 +503,10 @@ run_audit() {
         if [[ -n "$pip" && "$pip" != "${SERVER_IP:-}" ]]; then
             echo -e "  ${ok} Туннель Psiphon работает (выход ${pip})"
         else
-            echo -e "  ${bad} Туннель Psiphon не отвечает — vps-psiphon, journalctl -u vps-psiphon"
+            echo -e "  ${bad} Туннель Psiphon не отвечает — my3xui psiphon test, journalctl -u vps-psiphon"
         fi
         [[ "${PSIPHON_STATUS:-}" == "failed" ]] && \
-            echo -e "  ${bad} Маршруты Gemini через Psiphon не применены при установке — my3xui run 06_ai_routing"
+            echo -e "  ${bad} Маршруты Gemini через Psiphon не применены при установке — my3xui psiphon install"
     fi
 
     if [[ -n "${SERVER_IP:-}" ]]; then
@@ -1144,6 +1149,560 @@ inbounds_manage() {
     esac
 }
 
+_psiphon_env_get() {
+    local key="$1"
+    [[ -r "$PSIPHON_ENV_FILE" ]] || return 0
+    sed -n "s/^${key}=//p" "$PSIPHON_ENV_FILE" 2>/dev/null | head -n 1 | tr -d "'\"\r"
+}
+
+_psiphon_is_installed() {
+    command -v vps-psiphon >/dev/null 2>&1 || [[ -f "$PSIPHON_ENV_FILE" ]]
+}
+
+_psiphon_normalize_region() {
+    local raw="$1" norm deny_list
+    norm=$(printf '%s' "$raw" | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+    if [[ "$norm" == "AUTO" ]]; then
+        printf 'auto\n'
+        return 0
+    fi
+    if [[ ! "$norm" =~ ^[A-Z]{2}$ ]]; then
+        echo -e "${RED}[ERR] Некорректный код страны: ${raw} (нужен 2-буквенный код ISO, например DE/NL/US, или auto).${NC}" >&2
+        return 1
+    fi
+    deny_list=$(_psiphon_env_get DENY_REGIONS)
+    [[ -n "$deny_list" ]] || deny_list="$PSIPHON_DENY_DEFAULT"
+    case " ${deny_list} " in
+        *" ${norm} "*)
+            echo -e "${RED}[ERR] Регион ${norm} находится в списке запрещённых для Google/Gemini (${deny_list}) — выберите другую страну.${NC}" >&2
+            return 2
+            ;;
+    esac
+    printf '%s\n' "$norm"
+}
+
+_psiphon_warn_unknown_region() {
+    local code="$1"
+    [[ "$code" == "auto" ]] && return 0
+    case " ${PSIPHON_KNOWN_REGIONS} " in
+        *" ${code} "*) return 0 ;;
+    esac
+    local hint=""
+    [[ "$code" == "UK" ]] && hint=" (для Великобритании используется код GB)"
+    echo -e "${YELLOW}[WARN] Код ${code} отсутствует в стандартном списке стран vps-psiphon${hint} — попытка всё равно будет выполнена.${NC}"
+}
+
+show_psiphon_status() {
+    echo -e "\n${BOLD}${CYAN}=== PSIPHON (ВЫХОД ДЛЯ GEMINI) ===${NC}"
+    local installed=false
+    _psiphon_is_installed && installed=true
+
+    local bind port req_region pool svc_act wd_act ct_st sr=""
+    bind=$(_psiphon_env_get BIND)
+    bind="${bind:-127.0.0.1}"
+    port=$(_psiphon_env_get SOCKS_PORT)
+    port="${port:-${PSIPHON_PORT:-1080}}"
+    if [[ -r "$PSIPHON_ENV_FILE" ]] && grep -q '^EGRESS_REGION=' "$PSIPHON_ENV_FILE" 2>/dev/null; then
+        req_region=$(_psiphon_env_get EGRESS_REGION)
+    else
+        req_region="${PSIPHON_REGION:-}"
+    fi
+    pool=$(_psiphon_env_get REGION_POOL)
+
+    if [[ "${AI_MODE:-none}" == "psiphon" ]]; then
+        echo -e "  Режим:      ${GREEN}ВКЛЮЧЁН${NC} (AI_MODE=psiphon)"
+    else
+        echo -e "  Режим:      ${YELLOW}ОТКЛЮЧЁН${NC} (AI_MODE=${AI_MODE:-none})"
+    fi
+
+    if ! $installed; then
+        echo -e "  Установка:  ${YELLOW}не установлен${NC}"
+        echo -e "  Подсказка:  установка — ${CYAN}my3xui psiphon install${NC}\n"
+        return 0
+    fi
+
+    svc_act=$(systemctl is-active vps-psiphon 2>/dev/null || true)
+    wd_act=$(systemctl is-active vps-psiphon-watchdog.timer 2>/dev/null || true)
+    if [[ "$svc_act" == "active" ]]; then
+        echo -e "  Служба:     ${GREEN}${svc_act}${NC} (watchdog: ${wd_act:-inactive})"
+    else
+        echo -e "  Служба:     ${RED}${svc_act:-inactive}${NC} (watchdog: ${wd_act:-inactive})"
+    fi
+
+    if command -v docker >/dev/null 2>&1; then
+        ct_st=$(docker ps --filter "name=^vps-psiphon$" --format '{{.Status}}' 2>/dev/null || true)
+        echo "  Контейнер:  ${ct_st:-не запущен}"
+        sr=$(docker logs vps-psiphon 2>&1 | grep -oE '"serverRegion":"[A-Z]{2}"' | tail -n 1 | cut -d'"' -f4 || true)
+    fi
+
+    echo "  SOCKS5:     ${bind}:${port}"
+    echo "  Страна:     ${req_region:-auto}${sr:+ (текущий сервер: ${sr})}"
+    [[ -n "$pool" ]] && echo "  Пул стран:  ${pool}"
+
+    local ipd_label="нет"
+    [[ "${PSIPHON_IP_DETECT:-false}" == "true" ]] && ipd_label="да"
+    case "${PSIPHON_STATUS:-off}" in
+        ok)
+            echo -e "  Маршруты:   ${GREEN}применены в Xray${NC} (ip-geo-detect: ${ipd_label})"
+            ;;
+        failed)
+            echo -e "  Маршруты:   ${RED}не применены (PSIPHON_STATUS=failed)${NC} — выполните: my3xui run 06_ai_routing"
+            ;;
+        *)
+            echo -e "  Маршруты:   ${YELLOW}отключены (${PSIPHON_STATUS:-off})${NC}"
+            ;;
+    esac
+    echo ""
+}
+
+psiphon_test() {
+    local quick=false arg
+    for arg in "$@"; do
+        case "$arg" in
+            --quick|-q) quick=true ;;
+            *)
+                echo "Использование: my3xui psiphon test [--quick]"
+                return 1
+                ;;
+        esac
+    done
+
+    local ok="${GREEN}[OK]${NC}" bad="${RED}[FAIL]${NC}" warn="${YELLOW}[WARN]${NC}"
+    echo -e "\n${BOLD}${CYAN}=== ТЕСТ ПОДКЛЮЧЕНИЯ PSIPHON ===${NC}"
+
+    if ! _psiphon_is_installed; then
+        echo -e "  ${bad} Psiphon не установлен (установка: my3xui psiphon install)\n"
+        return 1
+    fi
+
+    local svc_act
+    svc_act=$(systemctl is-active vps-psiphon 2>/dev/null || true)
+    if [[ "$svc_act" != "active" ]]; then
+        echo -e "  ${bad} Служба vps-psiphon не активна (статус: ${svc_act:-inactive}) — проверьте journalctl -u vps-psiphon\n"
+        return 1
+    fi
+    echo -e "  ${ok} Служба vps-psiphon активна"
+
+    local bind port req_region deny_regions server_ip exit_ip
+    bind=$(_psiphon_env_get BIND)
+    bind="${bind:-127.0.0.1}"
+    port=$(_psiphon_env_get SOCKS_PORT)
+    port="${port:-${PSIPHON_PORT:-1080}}"
+    if [[ -r "$PSIPHON_ENV_FILE" ]] && grep -q '^EGRESS_REGION=' "$PSIPHON_ENV_FILE" 2>/dev/null; then
+        req_region=$(_psiphon_env_get EGRESS_REGION)
+    else
+        req_region="${PSIPHON_REGION:-}"
+    fi
+    deny_regions=$(_psiphon_env_get DENY_REGIONS)
+    [[ -n "$deny_regions" ]] || deny_regions="$PSIPHON_DENY_DEFAULT"
+
+    server_ip="${SERVER_IP:-}"
+    if [[ -z "$server_ip" ]]; then
+        server_ip=$(curl -4 -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)
+    fi
+
+    exit_ip=$(curl -4 -fsS --max-time 15 --socks5-hostname "${bind}:${port}" https://api.ipify.org 2>/dev/null || true)
+    if [[ -z "$exit_ip" ]]; then
+        echo -e "  ${bad} Туннель SOCKS5 (${bind}:${port}) не отвечает"
+        echo -e "  Подсказка: проверьте docker logs vps-psiphon и journalctl -u vps-psiphon\n"
+        return 1
+    fi
+    if [[ -n "$server_ip" && "$exit_ip" == "$server_ip" ]]; then
+        echo -e "  ${bad} Трафик вышел с IP сервера (${exit_ip}) — туннель Psiphon не работает\n"
+        return 1
+    fi
+    echo -e "  ${ok} Туннель SOCKS5 (${bind}:${port}): выходной IP ${exit_ip}${server_ip:+ (IP VPS: ${server_ip})}"
+
+    local r204 code204 time204
+    r204=$(curl -s -o /dev/null --max-time 15 --socks5-hostname "${bind}:${port}" \
+        -w '%{http_code} %{time_total}' https://www.gstatic.com/generate_204 2>/dev/null || true)
+    code204="${r204%% *}"
+    time204="${r204##* }"
+    if [[ "$code204" == "204" ]]; then
+        echo -e "  ${ok} Проверка связности (generate_204): HTTP 204 за ${time204} с"
+    else
+        echo -e "  ${warn} Проверка связности (generate_204): HTTP ${code204:-000}"
+    fi
+
+    local test_failed=false sr="" gl=""
+    if command -v docker >/dev/null 2>&1; then
+        sr=$(docker logs vps-psiphon 2>&1 | grep -oE '"serverRegion":"[A-Z]{2}"' | tail -n 1 | cut -d'"' -f4 || true)
+    fi
+    gl=$(curl -s --max-time 20 --socks5-hostname "${bind}:${port}" -H 'Accept-Language: en-US' \
+        https://www.youtube.com/ 2>/dev/null | grep -oE '"GL":"[A-Z]{2}"' | head -n 1 | cut -d'"' -f4 || true)
+
+    if [[ -n "$gl" ]]; then
+        case " ${deny_regions} " in
+            *" ${gl} "*)
+                echo -e "  ${bad} Страна по версии Google: ${gl} (в списке запрещённых — смените страну: my3xui psiphon region)"
+                test_failed=true
+                ;;
+            *)
+                if [[ -n "$sr" && "$gl" != "$sr" ]]; then
+                    echo -e "  ${warn} Расхождение страны: Google видит ${gl}, сервер Psiphon — ${sr} (возможен отказ Gemini)"
+                else
+                    echo -e "  ${ok} Страна выхода: ${gl}${sr:+ (сервер Psiphon: ${sr})}${req_region:+ [запрошена: ${req_region}]}"
+                fi
+                ;;
+        esac
+    elif [[ -n "$sr" ]]; then
+        echo -e "  ${warn} Сервер Psiphon: ${sr}, но определить страну по версии Google не удалось"
+    else
+        echo -e "  ${warn} Не удалось определить страну выхода"
+    fi
+
+    if $quick; then
+        echo -e "  ${CYAN}[INFO]${NC} Проверка Gemini пропущена (--quick)"
+    elif [[ -x "$PSIPHON_GEMINI_CHECK" ]]; then
+        echo -e "  ${CYAN}[INFO]${NC} Проверка доступа к Gemini (может занять до 30-60 с)..."
+        local gem_rc=0 gem_out=""
+        gem_out=$("$PSIPHON_GEMINI_CHECK" 2>&1) || gem_rc=$?
+        case "$gem_rc" in
+            0) echo -e "  ${ok} Gemini: ${gem_out}" ;;
+            1)
+                echo -e "  ${bad} Gemini: ${gem_out}"
+                test_failed=true
+                ;;
+            3)
+                echo -e "  ${warn} Gemini: ${gem_out}"
+                test_failed=true
+                ;;
+            *) echo -e "  ${warn} Gemini: ${gem_out:-нет ответа}" ;;
+        esac
+    else
+        local g_code
+        g_code=$(curl -s -o /dev/null --max-time 15 --socks5-hostname "${bind}:${port}" \
+            -w '%{http_code}' https://gemini.google.com/app 2>/dev/null || echo "000")
+        if [[ "$g_code" =~ ^(200|301|302)$ ]]; then
+            echo -e "  ${ok} Gemini (HTTP): ответ ${g_code}"
+        else
+            echo -e "  ${warn} Gemini (HTTP): ответ ${g_code:-000}"
+        fi
+    fi
+
+    if [[ "${AI_MODE:-none}" == "psiphon" && "${PSIPHON_STATUS:-}" == "ok" ]]; then
+        echo -e "  ${ok} Маршруты Gemini в Xray активны (psiphon-out -> ${bind}:${port})"
+    else
+        echo -e "  ${warn} Маршруты Gemini в Xray не активны (AI_MODE=${AI_MODE:-none}, PSIPHON_STATUS=${PSIPHON_STATUS:-off}) — выполните: my3xui run 06_ai_routing"
+    fi
+
+    echo ""
+    if $test_failed; then
+        return 1
+    fi
+    return 0
+}
+
+psiphon_region() {
+    if ! command -v vps-psiphon >/dev/null 2>&1; then
+        echo -e "${RED}[ERR] Psiphon не установлен. Сначала выполните: my3xui psiphon install${NC}"
+        return 1
+    fi
+
+    if [[ $# -gt 1 ]]; then
+        echo "Использование: my3xui psiphon region [CC|auto]"
+        return 1
+    fi
+
+    local raw_region="${1:-}" cur_region
+    if [[ -r "$PSIPHON_ENV_FILE" ]] && grep -q '^EGRESS_REGION=' "$PSIPHON_ENV_FILE" 2>/dev/null; then
+        cur_region=$(_psiphon_env_get EGRESS_REGION)
+    else
+        cur_region="${PSIPHON_REGION:-}"
+    fi
+
+    if [[ -z "$raw_region" ]]; then
+        echo -e "\n${BOLD}${CYAN}=== ИЗМЕНЕНИЕ СТРАНЫ PSIPHON ===${NC}"
+        echo "  Текущая страна:  ${cur_region:-auto}"
+        echo "  Доступные коды:  ${PSIPHON_KNOWN_REGIONS}"
+        echo "                   auto — автовыбор страны"
+        read -erp "  Новая страна (код ISO, напр. DE/NL/US, или auto) [Enter — отмена]: " raw_region
+        [[ -n "${raw_region// /}" ]] || { echo "Отменено."; return 0; }
+    fi
+
+    local norm_region state_region
+    if ! norm_region=$(_psiphon_normalize_region "$raw_region"); then
+        return 1
+    fi
+    _psiphon_warn_unknown_region "$norm_region"
+
+    state_region="$norm_region"
+    [[ "$norm_region" == "auto" ]] && state_region=""
+
+    echo -e "${CYAN}Переключение Psiphon на регион ${norm_region} (перезапуск контейнера и ожидание туннеля ~45 с)...${NC}"
+    if ! vps-psiphon region "$norm_region"; then
+        echo -e "${RED}[ERR] Не удалось переключить регион Psiphon на ${norm_region}.${NC}"
+        return 1
+    fi
+
+    if [[ -f "$STATE_FILE" ]]; then
+        # shellcheck disable=SC1091
+        source "${INSTALL_DIR}/lib/common.sh" && save_var PSIPHON_REGION "$state_region"
+    fi
+    PSIPHON_REGION="$state_region"
+    echo -e "${GREEN}[OK] Регион Psiphon изменён на ${norm_region}.${NC}"
+    if [[ "${AI_MODE:-none}" == "psiphon" && "${PSIPHON_STATUS:-}" == "failed" ]]; then
+        echo -e "${YELLOW}[INFO] Маршруты Gemini ранее не были применены в Xray — примените: my3xui run 06_ai_routing${NC}"
+    fi
+}
+
+psiphon_install() {
+    local yes=false region_arg="" ip_detect_arg="" arg
+    for arg in "$@"; do
+        case "$arg" in
+            -y|--yes) yes=true ;;
+            --ip-detect) ip_detect_arg="true" ;;
+            --no-ip-detect) ip_detect_arg="false" ;;
+            -*)
+                echo "Использование: my3xui psiphon install [CC|auto] [-y] [--ip-detect|--no-ip-detect]"
+                return 1
+                ;;
+            *)
+                if [[ -n "$region_arg" ]]; then
+                    echo "Использование: my3xui psiphon install [CC|auto] [-y] [--ip-detect|--no-ip-detect]"
+                    return 1
+                fi
+                region_arg="$arg"
+                ;;
+        esac
+    done
+
+    if [[ ! -f "$STATE_FILE" ]]; then
+        echo -e "${RED}[ERR] Файл состояния ${STATE_FILE} не найден.${NC}"
+        return 1
+    fi
+    # shellcheck disable=SC1090
+    source "$STATE_FILE"
+    if [[ -z "${DOMAIN:-}" || -z "${PANEL_PORT:-}" || -z "${PANEL_PATH:-}" ]]; then
+        echo -e "${RED}[ERR] В ${STATE_FILE} не заданы DOMAIN, PANEL_PORT или PANEL_PATH.${NC}"
+        return 1
+    fi
+    if [[ ! -f "${INSTALL_DIR}/install.sh" || ! -f "${INSTALL_DIR}/modules/06_ai_routing.sh" ]]; then
+        echo -e "${RED}[ERR] Модуль 06_ai_routing не найден в ${INSTALL_DIR}.${NC}"
+        return 1
+    fi
+
+    local already_installed=false
+    _psiphon_is_installed && already_installed=true
+
+    local default_region="DE"
+    if [[ -n "${PSIPHON_REGION:-}" ]]; then
+        default_region="$PSIPHON_REGION"
+    elif [[ "${AI_MODE:-none}" == "psiphon" ]]; then
+        default_region="auto"
+    fi
+
+    echo -e "\n${BOLD}${CYAN}=== УСТАНОВКА PSIPHON (ВЫХОД ДЛЯ GEMINI) ===${NC}"
+    if $already_installed && [[ "${PSIPHON_STATUS:-}" == "ok" ]] && ! $yes; then
+        local reinstall_ans=""
+        echo -e "${YELLOW}Psiphon уже установлен (регион: ${PSIPHON_REGION:-auto}, маршруты активны).${NC}"
+        read -erp "Переустановить Psiphon и переприменить маршруты Xray? [y/N]: " reinstall_ans
+        [[ "${reinstall_ans:-N}" =~ ^[Yy]$ ]] || { echo "Отменено."; return 0; }
+    fi
+
+    local chosen_region
+    if [[ -n "$region_arg" ]]; then
+        chosen_region="$region_arg"
+    elif $yes; then
+        chosen_region="$default_region"
+    else
+        echo "  Доступные страны: ${PSIPHON_KNOWN_REGIONS} (или auto)"
+        read -erp "  Регион Psiphon [${default_region}]: " chosen_region
+        chosen_region="${chosen_region:-$default_region}"
+    fi
+
+    local norm_region state_region
+    if ! norm_region=$(_psiphon_normalize_region "$chosen_region"); then
+        return 1
+    fi
+    _psiphon_warn_unknown_region "$norm_region"
+    state_region="$norm_region"
+    [[ "$norm_region" == "auto" ]] && state_region=""
+
+    local ip_detect="${PSIPHON_IP_DETECT:-false}"
+    if [[ -n "$ip_detect_arg" ]]; then
+        ip_detect="$ip_detect_arg"
+    elif ! $yes; then
+        local ipd_def="N" ipd_ans=""
+        [[ "$ip_detect" == "true" ]] && ipd_def="Y"
+        read -erp "  Пускать IP-чекеры (ip-geo-detect) через Psiphon? [${ipd_def}]: " ipd_ans
+        ipd_ans="${ipd_ans:-$ipd_def}"
+        if [[ "$ipd_ans" =~ ^[Yy]$ ]]; then
+            ip_detect="true"
+        else
+            ip_detect="false"
+        fi
+    fi
+
+    local port="${PSIPHON_PORT:-1080}"
+    if ! $yes && { ! $already_installed || [[ "${PSIPHON_STATUS:-}" != "ok" ]]; }; then
+        local confirm=""
+        echo "  Регион: ${norm_region} | SOCKS5: 127.0.0.1:${port} | ip-geo-detect: ${ip_detect}"
+        read -erp "Продолжить установку Psiphon и настройку маршрутов Gemini в Xray? [Y/n]: " confirm
+        [[ "${confirm:-Y}" =~ ^[Nn]$ ]] && { echo "Отменено."; return 0; }
+    fi
+
+    local prev_ai_mode="${AI_MODE:-none}"
+    local prev_region="${PSIPHON_REGION:-}"
+    local prev_ip_detect="${PSIPHON_IP_DETECT:-false}"
+    local prev_status="${PSIPHON_STATUS:-off}"
+
+    # shellcheck disable=SC1091
+    source "${INSTALL_DIR}/lib/common.sh"
+    save_var AI_MODE "psiphon"
+    save_var PSIPHON_REGION "$state_region"
+    save_var PSIPHON_PORT "$port"
+    save_var PSIPHON_IP_DETECT "$ip_detect"
+
+    if ! bash "${INSTALL_DIR}/install.sh" --only 06_ai_routing; then
+        if ! _psiphon_is_installed; then
+            save_var AI_MODE "$prev_ai_mode"
+            save_var PSIPHON_REGION "$prev_region"
+            save_var PSIPHON_IP_DETECT "$prev_ip_detect"
+            save_var PSIPHON_STATUS "$prev_status"
+        fi
+        echo -e "${RED}[ERR] Установка Psiphon завершилась с ошибкой.${NC}"
+        return 1
+    fi
+
+    # shellcheck disable=SC1090
+    source "$STATE_FILE"
+    if [[ "${PSIPHON_STATUS:-}" == "ok" ]]; then
+        echo -e "${GREEN}[OK] Psiphon установлен (регион: ${norm_region}), маршруты Gemini активированы в Xray.${NC}\n"
+        return 0
+    fi
+    echo -e "${YELLOW}[WARN] Psiphon установлен, но туннель не успел подняться — маршруты Gemini пока не добавлены.${NC}"
+    echo -e "  Проверьте: ${CYAN}my3xui psiphon test${NC}, затем повторите: ${CYAN}my3xui psiphon install -y${NC}\n"
+    return 1
+}
+
+psiphon_uninstall() {
+    local yes=false arg
+    for arg in "$@"; do
+        case "$arg" in
+            -y|--yes) yes=true ;;
+            *)
+                echo "Использование: my3xui psiphon uninstall [-y]"
+                return 1
+                ;;
+        esac
+    done
+
+    if ! _psiphon_is_installed \
+        && [[ "${AI_MODE:-none}" != "psiphon" ]] \
+        && [[ ! -d /opt/vps-psiphon ]] \
+        && [[ ! -f /etc/systemd/system/vps-psiphon.service ]]; then
+        echo -e "${YELLOW}Psiphon не установлен и не включён в конфигурации.${NC}"
+        return 0
+    fi
+
+    echo -e "\n${BOLD}${CYAN}=== УДАЛЕНИЕ PSIPHON ===${NC}"
+    echo "  Будут сняты маршруты Gemini (psiphon-out) из Xray — трафик пойдёт напрямую с IP VPS."
+    echo "  Контейнер, образ, службы systemd, конфиг и утилита vps-psiphon будут удалены (Docker останется)."
+    if ! $yes; then
+        local confirm=""
+        read -erp "Удалить Psiphon и отключить маршруты Gemini? [y/N]: " confirm
+        [[ "${confirm:-N}" =~ ^[Yy]$ ]] || { echo "Отменено."; return 0; }
+    fi
+
+    if [[ -f "$STATE_FILE" ]]; then
+        # shellcheck disable=SC1091
+        source "${INSTALL_DIR}/lib/common.sh"
+        save_var AI_MODE "none"
+        save_var PSIPHON_STATUS "off"
+        AI_MODE="none"
+        PSIPHON_STATUS="off"
+        if [[ -n "${PANEL_PORT:-}" && -n "${PANEL_PATH:-}" \
+            && -f "${INSTALL_DIR}/install.sh" && -f "${INSTALL_DIR}/modules/06_ai_routing.sh" ]]; then
+            echo -e "${CYAN}Снятие маршрутов Psiphon из Xray...${NC}"
+            if ! bash "${INSTALL_DIR}/install.sh" --only 06_ai_routing; then
+                echo -e "${YELLOW}[WARN] Не удалось снять маршруты в 3x-ui — продолжаю удаление Psiphon; позже выполните: my3xui run 06_ai_routing${NC}"
+            fi
+        fi
+    fi
+
+    local uninstall_ok=false
+    if command -v vps-psiphon >/dev/null 2>&1; then
+        echo -e "${CYAN}Удаление контейнера, служб и файлов vps-psiphon...${NC}"
+        if vps-psiphon uninstall; then
+            uninstall_ok=true
+        else
+            echo -e "${YELLOW}[WARN] vps-psiphon uninstall завершился с ошибкой — выполняю доочистку...${NC}"
+        fi
+    fi
+
+    if ! $uninstall_ok; then
+        systemctl disable --now vps-psiphon-watchdog.timer vps-psiphon-watchdog.service vps-psiphon.service >/dev/null 2>&1 || true
+        if command -v docker >/dev/null 2>&1; then
+            docker rm -f vps-psiphon >/dev/null 2>&1 || true
+        fi
+        rm -rf /etc/systemd/system/vps-psiphon.service \
+               /etc/systemd/system/vps-psiphon-watchdog.service \
+               /etc/systemd/system/vps-psiphon-watchdog.timer \
+               "$PSIPHON_ENV_FILE" /opt/vps-psiphon \
+               /usr/local/sbin/vps-psiphon /usr/local/sbin/vps-psiphon-run \
+               /usr/local/sbin/vps-psiphon-prestart /usr/local/sbin/vps-psiphon-watchdog \
+               /usr/local/sbin/vps-psiphon-gemini-check /usr/local/sbin/vps-psiphon-advance-region \
+               /var/lib/vps-psiphon-watchdog.state /var/lib/vps-psiphon-watchdog.seen \
+               /var/log/vps-psiphon-watchdog.log /tmp/vps-psiphon.speed 2>/dev/null || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    rm -f "$PSIPHON_INSTALL_LOG" 2>/dev/null || true
+
+    echo -e "${GREEN}[OK] Psiphon удалён, маршруты Gemini отключены.${NC}\n"
+}
+
+psiphon_menu() {
+    while true; do
+        echo "  [1] Обновить статус"
+        echo "  [2] Тестировать подключение"
+        echo "  [3] Изменить страну (регион)"
+        echo "  [4] Установить / переустановить Psiphon"
+        echo "  [5] Удалить Psiphon"
+        echo "  [0] Назад"
+        read -erp "  Действие (Psiphon): " pc
+        case "${pc:-0}" in
+            1) show_psiphon_status || true ;;
+            2) psiphon_test || true ;;
+            3) psiphon_region || true ;;
+            4) psiphon_install || true ;;
+            5) psiphon_uninstall || true ;;
+            0|"") break ;;
+            *) echo -e "${YELLOW}Неизвестный выбор.${NC}" ;;
+        esac
+    done
+}
+
+psiphon_manage() {
+    local sub="${1:-status}"
+    [[ $# -gt 0 ]] && shift
+    case "$sub" in
+        status)
+            show_psiphon_status
+            ;;
+        menu)
+            show_psiphon_status || true
+            psiphon_menu
+            ;;
+        test|check)
+            psiphon_test "$@"
+            ;;
+        region|country|set-region)
+            psiphon_region "$@"
+            ;;
+        install|setup)
+            psiphon_install "$@"
+            ;;
+        uninstall|remove|delete)
+            psiphon_uninstall "$@"
+            ;;
+        *)
+            echo "Использование: my3xui psiphon [status|menu|test [--quick]|region [CC|auto]|install [CC|auto] [-y] [--ip-detect|--no-ip-detect]|uninstall [-y]]"
+            return 1
+            ;;
+    esac
+}
+
 node_backup() {
     local out_arg="${1:-}"
     # shellcheck disable=SC1091
@@ -1303,6 +1862,7 @@ case "${1:-}" in
     ssh)             ssh_manage "${2:-status}" ;;
     mask)            mask_manage "${2:-status}" "${3:-}" "${4:-}" ;;
     inbounds)        shift; inbounds_manage "$@" ;;
+    psiphon)         shift; psiphon_manage "$@" ;;
     update-scanners) /usr/local/sbin/update-antiscan.py ;;
     backup)          shift; node_backup "${1:-}" ;;
     run)             bash "${INSTALL_DIR}/install.sh" --only "${2:-}" ;;
@@ -1320,12 +1880,13 @@ case "${1:-}" in
             echo "  5. Управление SSH (ключи / порт / пароль)"
             echo "  6. Маскировка домена (шаблон сайта)"
             echo "  7. Инбаунды 3x-ui (статус / пересоздание)"
-            echo "  8. Обновить списки сканеров"
-            echo "  9. Создать резервную копию ноды"
-            echo " 10. Обновить модули из GitHub"
-            echo -e " 11. ${RED}Полная очистка сервера${NC}"
+            echo "  8. Psiphon для Gemini (тест / страна / установка)"
+            echo "  9. Обновить списки сканеров"
+            echo " 10. Создать резервную копию ноды"
+            echo " 11. Обновить модули из GitHub"
+            echo -e " 12. ${RED}Полная очистка сервера${NC}"
             echo "  0. Выход"
-            read -erp "Выбор [0-11]: " ch
+            read -erp "Выбор [0-12]: " ch
             case "$ch" in
                 1) show_info ;;
                 2) show_creds ;;
@@ -1362,10 +1923,11 @@ case "${1:-}" in
                     esac
                     ;;
                 7) show_inbounds || true; inbounds_menu ;;
-                8) /usr/local/sbin/update-antiscan.py || true ;;
-                9) node_backup ;;
-                10) self_update ;;
-                11) clean_server ;;
+                8) show_psiphon_status || true; psiphon_menu ;;
+                9) /usr/local/sbin/update-antiscan.py || true ;;
+                10) node_backup ;;
+                11) self_update ;;
+                12) clean_server ;;
                 0) exit 0 ;;
             esac
         done

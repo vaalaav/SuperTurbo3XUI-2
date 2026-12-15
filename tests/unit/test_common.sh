@@ -545,5 +545,283 @@ check_not "inbounds recreate возвращает ошибку при сбое A
 check "при сбое recreate-inbounds база x-ui.db откатывается из снимка" \
     test "$(cat "$INB_TMP/etc_xui/x-ui.db")" == "ORIGINAL-DB"
 
+echo "my3xui psiphon (статус, тест, смена страны, установка, удаление)"
+PSI_TMP="$TMP/psi_test"
+mkdir -p "$PSI_TMP/install/lib" "$PSI_TMP/install/modules" "$PSI_TMP/state" "$PSI_TMP/backups" "$PSI_TMP/bin" "$PSI_TMP/bin_empty"
+cp "${REPO}/lib/common.sh" "$PSI_TMP/install/lib/common.sh"
+: > "$PSI_TMP/install/modules/06_ai_routing.sh"
+PSI_LOG="$PSI_TMP/actions.log"
+: > "$PSI_LOG"
+PSI_ENV="$PSI_TMP/vps-psiphon.env"
+PSI_INST_LOG="$PSI_TMP/psiphon-install.log"
+PSI_STATE="$PSI_TMP/state/state.env"
+
+cat <<'EOF' > "$PSI_TMP/install/install.sh"
+#!/usr/bin/env bash
+set -eu
+echo "install.sh $*" >> "$PSI_LOG"
+source "$STATE_FILE"
+echo "install_state AI_MODE=${AI_MODE:-} PSIPHON_REGION=${PSIPHON_REGION:-} PSIPHON_PORT=${PSIPHON_PORT:-} PSIPHON_IP_DETECT=${PSIPHON_IP_DETECT:-}" >> "$PSI_LOG"
+if [[ "${MOCK_INSTALL_ERR:-false}" == "true" ]]; then
+    exit 1
+fi
+source "${PSI_INSTALL_DIR}/lib/common.sh"
+if [[ "${AI_MODE:-none}" == "none" ]]; then
+    save_var PSIPHON_STATUS "off"
+elif [[ "${MOCK_PSIPHON_STATUS:-ok}" == "failed" ]]; then
+    save_var PSIPHON_STATUS "failed"
+else
+    save_var PSIPHON_STATUS "ok"
+fi
+EOF
+chmod +x "$PSI_TMP/install/install.sh"
+
+cat <<'EOF' > "$PSI_TMP/bin/vps-psiphon"
+#!/usr/bin/env bash
+echo "vps-psiphon $*" >> "$PSI_LOG"
+if [[ "${1:-}" == "region" ]]; then
+    r="${2:-}"
+    [[ "$r" == "auto" ]] && r=""
+    if [[ -f "$PSIPHON_ENV_FILE" ]]; then
+        sed -i "s/^EGRESS_REGION=.*/EGRESS_REGION=${r}/" "$PSIPHON_ENV_FILE"
+    fi
+fi
+exit 0
+EOF
+
+cat <<'EOF' > "$PSI_TMP/bin/systemctl"
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$PSI_LOG"
+if [[ "${1:-}" == "is-active" ]]; then
+    echo "${MOCK_PSI_SVC:-active}"
+    [[ "${MOCK_PSI_SVC:-active}" == "active" ]]
+    exit $?
+fi
+exit 0
+EOF
+
+cat <<'EOF' > "$PSI_TMP/bin/docker"
+#!/usr/bin/env bash
+echo "docker $*" >> "$PSI_LOG"
+case "${1:-}" in
+    ps)   echo "Up 2 hours" ;;
+    logs) echo '{"data":{"serverRegion":"'"${MOCK_PSI_SR:-DE}"'"},"noticeType":"ServerRegion"}' ;;
+esac
+exit 0
+EOF
+
+cat <<'EOF' > "$PSI_TMP/bin/curl"
+#!/usr/bin/env bash
+case "$*" in
+    *"api.ipify.org"*)
+        if [[ "${MOCK_PSI_SOCKS_DOWN:-false}" == "true" ]]; then
+            exit 7
+        fi
+        printf '%s' "${MOCK_PSI_EXIT_IP:-198.51.100.77}"
+        ;;
+    *"generate_204"*)
+        printf '204 0.120'
+        ;;
+    *"youtube.com"*)
+        printf '{"GL":"%s"}' "${MOCK_PSI_GL:-DE}"
+        ;;
+    *"gemini.google.com"*)
+        printf '200'
+        ;;
+esac
+EOF
+
+PSI_GEM="$PSI_TMP/vps-psiphon-gemini-check"
+cat <<'EOF' > "$PSI_GEM"
+#!/usr/bin/env bash
+echo "gemini-check" >> "$PSI_LOG"
+case "${MOCK_GEM_RC:-0}" in
+    0) echo "ok — Gemini replies, and places this exit in Germany"; exit 0 ;;
+    1) echo "REFUSED — Gemini declines this exit (error 1060, no reply)"; exit 1 ;;
+    3) echo "CAPTCHA — Google sends a browser on this exit to /sorry"; exit 3 ;;
+    *) echo "inconclusive"; exit 2 ;;
+esac
+EOF
+chmod +x "$PSI_TMP/bin"/* "$PSI_GEM"
+
+PSI_CLI="$PSI_TMP/my3xui"
+sed -e 's|^\[\[ \$EUID -eq 0 \]\].*|true|' \
+    -e "s|^STATE_FILE=.*|STATE_FILE=\"${PSI_STATE}\"|" \
+    -e "s|^INSTALL_DIR=.*|INSTALL_DIR=\"${PSI_TMP}/install\"|" \
+    "${REPO}/cli/my3xui" > "$PSI_CLI"
+chmod +x "$PSI_CLI"
+
+cat <<'EOF' > "$PSI_STATE"
+DOMAIN=node.example.com
+SERVER_IP=203.0.113.10
+PANEL_PORT=41234
+PANEL_PATH=panelpath
+PANEL_USER=admin
+PANEL_PASS=Pass123
+AI_MODE=none
+PSIPHON_REGION=DE
+PSIPHON_PORT=1080
+PSIPHON_IP_DETECT=false
+PSIPHON_STATUS=off
+EOF
+
+run_psi_cli() {
+    local bin_dir="$1"
+    shift
+    env PATH="${bin_dir}:${PATH}" STATE_DIR="$PSI_TMP/state" STATE_FILE="$PSI_STATE" \
+        BACKUP_ROOT="$PSI_TMP/backups" LOG_FILE="$PSI_TMP/log" \
+        PSIPHON_ENV_FILE="$PSI_ENV" PSIPHON_GEMINI_CHECK="$PSI_GEM" \
+        PSIPHON_INSTALL_LOG="$PSI_INST_LOG" PSI_LOG="$PSI_LOG" \
+        PSI_INSTALL_DIR="$PSI_TMP/install" "$PSI_CLI" "$@"
+}
+
+# 1. Статус и ошибки, когда Psiphon не установлен
+psi_off=$(run_psi_cli "$PSI_TMP/bin_empty" psiphon status)
+check "psiphon status без установки показывает не установлен" grep -q "не установлен" <<<"$psi_off"
+check_not "psiphon test без установки возвращает ошибку" \
+    run_psi_cli "$PSI_TMP/bin_empty" psiphon test >/dev/null 2>&1
+check_not "psiphon region без установки возвращает ошибку" \
+    run_psi_cli "$PSI_TMP/bin_empty" psiphon region NL >/dev/null 2>&1
+check "psiphon uninstall без установки завершается успешно" \
+    run_psi_cli "$PSI_TMP/bin_empty" psiphon uninstall -y >/dev/null
+
+# 2. Установка: отмена и неинтерактивная установка
+: > "$PSI_LOG"
+printf 'NL\nn\nn\n' | run_psi_cli "$PSI_TMP/bin_empty" psiphon install >/dev/null
+check_not "отмена psiphon install не вызывает install.sh" grep -q "install.sh" "$PSI_LOG"
+
+: > "$PSI_LOG"
+check_not "сбой install.sh при первой установке возвращает ошибку" \
+    env MOCK_INSTALL_ERR=true PATH="$PSI_TMP/bin_empty:$PATH" STATE_DIR="$PSI_TMP/state" STATE_FILE="$PSI_STATE" \
+        BACKUP_ROOT="$PSI_TMP/backups" LOG_FILE="$PSI_TMP/log" \
+        PSIPHON_ENV_FILE="$PSI_ENV" PSIPHON_GEMINI_CHECK="$PSI_GEM" \
+        PSIPHON_INSTALL_LOG="$PSI_INST_LOG" PSI_LOG="$PSI_LOG" \
+        PSI_INSTALL_DIR="$PSI_TMP/install" "$PSI_CLI" psiphon install NL -y >/dev/null 2>&1
+check "при сбое первой установки AI_MODE откатывается к none" \
+    grep -q '^AI_MODE=none$' "$PSI_STATE"
+
+: > "$PSI_LOG"
+check "psiphon install nl -y --ip-detect завершается успешно" \
+    run_psi_cli "$PSI_TMP/bin" psiphon install nl -y --ip-detect >/dev/null
+check "psiphon install вызывает install.sh --only 06_ai_routing" \
+    grep -q 'install.sh --only 06_ai_routing' "$PSI_LOG"
+check "psiphon install сохраняет AI_MODE=psiphon, PSIPHON_REGION=NL, PSIPHON_IP_DETECT=true" \
+    grep -q 'install_state AI_MODE=psiphon PSIPHON_REGION=NL PSIPHON_PORT=1080 PSIPHON_IP_DETECT=true' "$PSI_LOG"
+
+: > "$PSI_LOG"
+check "psiphon install auto -y очищает PSIPHON_REGION" \
+    run_psi_cli "$PSI_TMP/bin" psiphon install auto -y >/dev/null
+check "psiphon install auto сохраняет пустой PSIPHON_REGION" \
+    grep -q 'install_state AI_MODE=psiphon PSIPHON_REGION= PSIPHON_PORT=1080' "$PSI_LOG"
+
+check_not "psiphon install возвращает ошибку при PSIPHON_STATUS=failed" \
+    env MOCK_PSIPHON_STATUS=failed PATH="$PSI_TMP/bin:$PATH" STATE_DIR="$PSI_TMP/state" STATE_FILE="$PSI_STATE" \
+        BACKUP_ROOT="$PSI_TMP/backups" LOG_FILE="$PSI_TMP/log" \
+        PSIPHON_ENV_FILE="$PSI_ENV" PSIPHON_GEMINI_CHECK="$PSI_GEM" \
+        PSIPHON_INSTALL_LOG="$PSI_INST_LOG" PSI_LOG="$PSI_LOG" \
+        PSI_INSTALL_DIR="$PSI_TMP/install" "$PSI_CLI" psiphon install DE -y >/dev/null 2>&1
+
+# Восстанавливаем рабочее состояние для тестов status / test / region / uninstall
+cat <<'EOF' > "$PSI_ENV"
+BIND=127.0.0.1
+SOCKS_PORT=1080
+EGRESS_REGION=DE
+DENY_REGIONS='RU BY IR SY CU KP CN VE'
+EOF
+cat <<'EOF' > "$PSI_STATE"
+DOMAIN=node.example.com
+SERVER_IP=203.0.113.10
+PANEL_PORT=41234
+PANEL_PATH=panelpath
+PANEL_USER=admin
+PANEL_PASS=Pass123
+AI_MODE=psiphon
+PSIPHON_REGION=DE
+PSIPHON_PORT=1080
+PSIPHON_IP_DETECT=false
+PSIPHON_STATUS=ok
+EOF
+echo "log" > "$PSI_INST_LOG"
+
+# 3. Статус и тестирование подключения
+psi_st=$(run_psi_cli "$PSI_TMP/bin" psiphon status)
+check "psiphon status показывает ВКЛЮЧЁН и активную службу" \
+    bash -c 'grep -q "ВКЛЮЧЁН" <<<"$1" && grep -q "127.0.0.1:1080" <<<"$1" && grep -q "применены в Xray" <<<"$1"' _ "$psi_st"
+
+: > "$PSI_LOG"
+psi_ok=$(run_psi_cli "$PSI_TMP/bin" psiphon test)
+check "psiphon test успешен при рабочем туннеле и Gemini ok" \
+    bash -c 'grep -q "выходной IP 198.51.100.77" <<<"$1" && grep -q "Страна выхода: DE" <<<"$1" && grep -q "Gemini: ok" <<<"$1"' _ "$psi_ok"
+check "psiphon test вызывает gemini-check" grep -q "gemini-check" "$PSI_LOG"
+
+: > "$PSI_LOG"
+check "psiphon test --quick успешен и пропускает gemini-check" \
+    run_psi_cli "$PSI_TMP/bin" psiphon test --quick >/dev/null
+check_not "psiphon test --quick не вызывает gemini-check" grep -q "gemini-check" "$PSI_LOG"
+
+check_not "psiphon test падает, если выходной IP совпал с SERVER_IP" \
+    env MOCK_PSI_EXIT_IP=203.0.113.10 PATH="$PSI_TMP/bin:$PATH" STATE_DIR="$PSI_TMP/state" STATE_FILE="$PSI_STATE" \
+        BACKUP_ROOT="$PSI_TMP/backups" LOG_FILE="$PSI_TMP/log" \
+        PSIPHON_ENV_FILE="$PSI_ENV" PSIPHON_GEMINI_CHECK="$PSI_GEM" \
+        PSIPHON_INSTALL_LOG="$PSI_INST_LOG" PSI_LOG="$PSI_LOG" \
+        PSI_INSTALL_DIR="$PSI_TMP/install" "$PSI_CLI" psiphon test >/dev/null 2>&1
+
+check_not "psiphon test падает, если SOCKS5 не отвечает" \
+    env MOCK_PSI_SOCKS_DOWN=true PATH="$PSI_TMP/bin:$PATH" STATE_DIR="$PSI_TMP/state" STATE_FILE="$PSI_STATE" \
+        BACKUP_ROOT="$PSI_TMP/backups" LOG_FILE="$PSI_TMP/log" \
+        PSIPHON_ENV_FILE="$PSI_ENV" PSIPHON_GEMINI_CHECK="$PSI_GEM" \
+        PSIPHON_INSTALL_LOG="$PSI_INST_LOG" PSI_LOG="$PSI_LOG" \
+        PSI_INSTALL_DIR="$PSI_TMP/install" "$PSI_CLI" psiphon test >/dev/null 2>&1
+
+check_not "psiphon test падает, если Gemini вернул REFUSED (1060)" \
+    env MOCK_GEM_RC=1 PATH="$PSI_TMP/bin:$PATH" STATE_DIR="$PSI_TMP/state" STATE_FILE="$PSI_STATE" \
+        BACKUP_ROOT="$PSI_TMP/backups" LOG_FILE="$PSI_TMP/log" \
+        PSIPHON_ENV_FILE="$PSI_ENV" PSIPHON_GEMINI_CHECK="$PSI_GEM" \
+        PSIPHON_INSTALL_LOG="$PSI_INST_LOG" PSI_LOG="$PSI_LOG" \
+        PSI_INSTALL_DIR="$PSI_TMP/install" "$PSI_CLI" psiphon test >/dev/null 2>&1
+
+check_not "psiphon test падает, если Google видит запрещённую страну (RU)" \
+    env MOCK_PSI_GL=RU PATH="$PSI_TMP/bin:$PATH" STATE_DIR="$PSI_TMP/state" STATE_FILE="$PSI_STATE" \
+        BACKUP_ROOT="$PSI_TMP/backups" LOG_FILE="$PSI_TMP/log" \
+        PSIPHON_ENV_FILE="$PSI_ENV" PSIPHON_GEMINI_CHECK="$PSI_GEM" \
+        PSIPHON_INSTALL_LOG="$PSI_INST_LOG" PSI_LOG="$PSI_LOG" \
+        PSI_INSTALL_DIR="$PSI_TMP/install" "$PSI_CLI" psiphon test --quick >/dev/null 2>&1
+
+# 4. Изменение страны
+: > "$PSI_LOG"
+check "psiphon region nl нормализует код в NL и вызывает vps-psiphon region NL" \
+    run_psi_cli "$PSI_TMP/bin" psiphon region nl >/dev/null
+check "vps-psiphon region получил NL" grep -q '^vps-psiphon region NL$' "$PSI_LOG"
+check "state.env обновил PSIPHON_REGION=NL" grep -q '^PSIPHON_REGION=NL$' "$PSI_STATE"
+
+: > "$PSI_LOG"
+check "psiphon region auto вызывает vps-psiphon region auto" \
+    run_psi_cli "$PSI_TMP/bin" psiphon region auto >/dev/null
+check "vps-psiphon region получил auto" grep -q '^vps-psiphon region auto$' "$PSI_LOG"
+check "state.env очистил PSIPHON_REGION для auto" grep -q "^PSIPHON_REGION=''$" "$PSI_STATE"
+
+: > "$PSI_LOG"
+check_not "psiphon region отклоняет некорректный код USA" \
+    run_psi_cli "$PSI_TMP/bin" psiphon region USA >/dev/null 2>&1
+check_not "psiphon region отклоняет запрещённую страну RU" \
+    run_psi_cli "$PSI_TMP/bin" psiphon region RU >/dev/null 2>&1
+check_not "при ошибке валидации vps-psiphon не вызывается" grep -q 'vps-psiphon' "$PSI_LOG"
+
+# 5. Удаление
+: > "$PSI_LOG"
+printf 'n\n' | run_psi_cli "$PSI_TMP/bin" psiphon uninstall >/dev/null
+check_not "отмена psiphon uninstall не удаляет Psiphon" grep -q 'vps-psiphon uninstall' "$PSI_LOG"
+
+: > "$PSI_LOG"
+check "psiphon uninstall -y завершается успешно" \
+    run_psi_cli "$PSI_TMP/bin" psiphon uninstall -y >/dev/null
+check "psiphon uninstall снимает маршруты через install.sh --only 06_ai_routing" \
+    grep -q 'install.sh --only 06_ai_routing' "$PSI_LOG"
+check "psiphon uninstall вызывает vps-psiphon uninstall" \
+    grep -q '^vps-psiphon uninstall$' "$PSI_LOG"
+check "psiphon uninstall переводит AI_MODE=none и PSIPHON_STATUS=off" \
+    bash -c 'grep -q "^AI_MODE=none$" "$1" && grep -q "^PSIPHON_STATUS=off$" "$1"' _ "$PSI_STATE"
+check_not "psiphon uninstall удаляет лог установки" test -e "$PSI_INST_LOG"
+
 echo "итого: ${pass} ok, ${fail} FAIL"
 [[ $fail -eq 0 ]]
