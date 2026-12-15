@@ -9,7 +9,6 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xui_api  # noqa: E402 — импорт после добавления каталога lib в sys.path
 
-
 DEFAULT_PER_APP_LIST = (
     "org.telegram.messenger, com.whatsapp, com.instagram.android, "
     "com.google.android.youtube, com.twitter.android, com.facebook.katana, "
