@@ -722,6 +722,42 @@ class SubscriptionSettingsTest(unittest.TestCase):
             self.assertNotIn("ru-available-only-inside", api.updated["subJsonRules"])
             self.assertIn(f"SUB_JSON_PATH={sub_json_path}", state.read_text(encoding="utf-8").splitlines())
 
+            expected_per_app = (
+                "org.telegram.messenger, com.whatsapp, com.instagram.android, "
+                "com.google.android.youtube, com.twitter.android, com.facebook.katana, "
+                "com.google.android.apps.youtube.music, com.spotify.music, com.netflix.mediaclient"
+            )
+            expected_client_settings = {
+                "subHappAutoDetect": True,
+                "happLinkEnable": True,
+                "subEnableRouting": True,
+                "subHappNoLimit": False,
+                "subHideSettings": True,
+                "subHappSubInfoColor": "blue",
+                "subHappSubExpire": True,
+                "subHappNotificationExpire": True,
+                "subHappTunMode": "",
+                "subHappTunType": "",
+                "subHappExcludeApns": True,
+                "subHappPingType": "proxy",
+                "subHappLocalProxyAuth": "auto",
+                "subHappAutoConnect": False,
+                "subHappAutoConnectType": "lowestdelay",
+                "subHappPerAppMode": "on",
+                "subHappPerAppList": expected_per_app,
+                "subIncyAppAutoDetect": True,
+                "subIncySortOrder": "ping",
+                "subIncyHideUrl": "1",
+                "subIncyHideCheck": "",
+                "subIncyNoLimitEnabled": "1",
+                "subIncyPerAppEnable": "1",
+                "subIncyPerAppMode": "proxy",
+                "subIncyPerAppList": expected_per_app,
+                "subIncyEnableRouting": True,
+            }
+            for key, val in expected_client_settings.items():
+                self.assertEqual(api.updated[key], val, msg=f"unexpected value for {key}")
+
     def test_apply_subscription_settings_respects_disabled_routing(self) -> None:
         class DummyApi:
             def __init__(self) -> None:

@@ -10,6 +10,46 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import xui_api  # noqa: E402 — импорт после добавления каталога lib в sys.path
 
 
+DEFAULT_PER_APP_LIST = (
+    "org.telegram.messenger, com.whatsapp, com.instagram.android, "
+    "com.google.android.youtube, com.twitter.android, com.facebook.katana, "
+    "com.google.android.apps.youtube.music, com.spotify.music, com.netflix.mediaclient"
+)
+
+# Настройки подписки для клиентов Happ и Incy (3x-ui >= 3.11/3.12).
+HAPP_SUB_SETTINGS: dict[str, object] = {
+    "subHappAutoDetect": True,
+    "happLinkEnable": True,
+    "subEnableRouting": True,
+    "subHappNoLimit": False,
+    "subHideSettings": True,
+    "subHappSubInfoColor": "blue",
+    "subHappSubExpire": True,
+    "subHappNotificationExpire": True,
+    "subHappTunMode": "",
+    "subHappTunType": "",
+    "subHappExcludeApns": True,
+    "subHappPingType": "proxy",
+    "subHappLocalProxyAuth": "auto",
+    "subHappAutoConnect": False,
+    "subHappAutoConnectType": "lowestdelay",
+    "subHappPerAppMode": "on",
+    "subHappPerAppList": DEFAULT_PER_APP_LIST,
+}
+
+INCY_SUB_SETTINGS: dict[str, object] = {
+    "subIncyAppAutoDetect": True,
+    "subIncySortOrder": "ping",
+    "subIncyHideUrl": "1",
+    "subIncyHideCheck": "",
+    "subIncyNoLimitEnabled": "1",
+    "subIncyPerAppEnable": "1",
+    "subIncyPerAppMode": "proxy",
+    "subIncyPerAppList": DEFAULT_PER_APP_LIST,
+    "subIncyEnableRouting": True,
+}
+
+
 def _is_truthy(val: str | None, default: bool = False) -> bool:
     if val is None or not val.strip():
         return default
@@ -44,14 +84,8 @@ def apply_subscription_settings(
         happ_uri = xui_api.build_happ_routing_uri(env["DOMAIN"], env.get("GEO_PATH", ""), use_mirror)
         incy_uri = xui_api.build_incy_routing_uri()
         jr = json.dumps(xui_api.build_sub_json_rules())
-        for k in (
-            "subHappAutoDetect",
-            "happLinkEnable",
-            "subEnableRouting",
-            "subIncyAppAutoDetect",
-            "subIncyEnableRouting",
-        ):
-            s[k] = True
+        s.update(HAPP_SUB_SETTINGS)
+        s.update(INCY_SUB_SETTINGS)
         s.update(subJsonRules=jr, subRoutingRules=happ_uri, subIncyRoutingRules=incy_uri)
     else:
         for k in ("subEnableRouting", "subIncyEnableRouting"):

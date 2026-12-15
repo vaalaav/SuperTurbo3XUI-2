@@ -85,6 +85,37 @@ if [[ "${ENABLE_HAPP:-true}" == "true" ]]; then
         && ok "Happ routing задан (happ://routing/onadd/...)" || bad "некорректный subRoutingRules: ${happ_rule}"
     [[ "$incy_rule" == incy://routing/onadd/* ]] \
         && ok "INCY routing задан (incy://routing/onadd/...)" || bad "некорректный subIncyRoutingRules: ${incy_rule}"
+    if jq -e '.obj | has("subHideSettings") and has("subHappExcludeApns") and has("subHappPerAppMode") and has("subIncySortOrder") and has("subIncyPerAppMode")' <<<"$settings_json" >/dev/null; then
+        jq -e '.obj
+            | .subHappAutoDetect == true
+            and .happLinkEnable == true
+            and .subEnableRouting == true
+            and .subHappNoLimit == false
+            and .subHideSettings == true
+            and .subHappSubInfoColor == "blue"
+            and .subHappSubExpire == true
+            and .subHappNotificationExpire == true
+            and .subHappTunMode == ""
+            and .subHappTunType == ""
+            and .subHappExcludeApns == true
+            and .subHappPingType == "proxy"
+            and .subHappLocalProxyAuth == "auto"
+            and .subHappAutoConnect == false
+            and .subHappAutoConnectType == "lowestdelay"
+            and .subHappPerAppMode == "on"
+            and (.subHappPerAppList | contains("org.telegram.messenger") and contains("com.netflix.mediaclient"))
+            and .subIncyAppAutoDetect == true
+            and .subIncyEnableRouting == true
+            and .subIncySortOrder == "ping"
+            and .subIncyHideUrl == "1"
+            and .subIncyHideCheck == ""
+            and .subIncyNoLimitEnabled == "1"
+            and .subIncyPerAppEnable == "1"
+            and .subIncyPerAppMode == "proxy"
+            and (.subIncyPerAppList == .subHappPerAppList)' <<<"$settings_json" >/dev/null \
+            && ok "настройки подписки Happ и INCY применены" \
+            || bad "настройки подписки Happ/INCY не совпадают с ожидаемыми"
+    fi
 fi
 
 if [[ "${ENABLE_IP_LIMIT:-true}" == "true" ]]; then
