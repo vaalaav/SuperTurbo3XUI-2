@@ -125,6 +125,16 @@ my3xui inbounds             # Статус стандартных инбаунд
 my3xui inbounds menu        # Интерактивное меню восстановления и пересоздания инбаундов
 my3xui inbounds recreate [all|missing|reality|xhttp] [-y] [--no-attach-clients]
                             # Пересоздать инбаунды с ключами/путями из state.env и привязкой клиентов
+my3xui psiphon              # Статус Psiphon (служба, контейнер, регион, маршруты Xray)
+my3xui psiphon menu         # Интерактивное меню управления Psiphon
+my3xui psiphon test [--quick]
+                            # Тест подключения: SOCKS5, выходной IP, страна Google и проверка Gemini
+my3xui psiphon region [CC|auto]
+                            # Сменить страну выхода (например DE, NL, GB, US, auto) и обновить state.env
+my3xui psiphon install [CC|auto] [-y] [--ip-detect|--no-ip-detect]
+                            # Установить Psiphon и активировать маршруты Gemini в Xray
+my3xui psiphon uninstall [-y]
+                            # Снять маршруты Gemini из Xray и удалить Psiphon
 my3xui backup [путь]        # Архив с state.env, базой 3x-ui, ключами SSH и сертификатами
 my3xui run 07_nginx_config  # Перезапустить отдельный модуль
 my3xui self-update          # Обновить модули из GitHub
@@ -200,13 +210,17 @@ journalctl -u 3xui-node-geo-update -n 30           # результат посл
 3. до 3 минут ждёт, пока запрос через туннель выйдет в интернет не с IP сервера;
 4. **добавляет маршруты Gemini в Xray, только если туннель работает.** Иначе маршруты не добавляются (а оставшиеся от прошлого запуска снимаются), в `state.env` пишется `PSIPHON_STATUS=failed`, служба продолжает попытки, а повторить применение можно командой `my3xui run 06_ai_routing`.
 
-Управление туннелем — CLI самого vps-psiphon:
+Управление через `my3xui psiphon` (обновляет `state.env` и маршруты Xray) или напрямую через CLI `vps-psiphon`:
 
 ```bash
-vps-psiphon               # регион, выходной IP, вердикт Google и Gemini
-vps-psiphon rotate        # другой выходной IP
-vps-psiphon region NL     # сменить страну выхода
-journalctl -u vps-psiphon # журнал службы
+my3xui psiphon                # статус (режим, служба, контейнер, страна, маршруты Xray)
+my3xui psiphon test           # тест туннеля: SOCKS5, выходной IP, вердикт Google и Gemini
+my3xui psiphon region NL      # сменить страну выхода (или auto)
+my3xui psiphon install DE     # установить Psiphon и добавить маршруты Gemini в Xray
+my3xui psiphon uninstall      # снять маршруты Gemini из Xray и удалить Psiphon
+
+vps-psiphon rotate            # сменить выходной IP без смены страны
+journalctl -u vps-psiphon     # журнал службы
 ```
 
 Сторожевой процесс vps-psiphon каждые 5 минут проверяет выход и при необходимости меняет туннель. Замер скорости докачкой проект **отключает** (`--bulk-test-mb 0`): по умолчанию vps-psiphon докачивает для него 4 МБ, это около 35 ГБ трафика в месяц. Без замера выход оценивается по странице YouTube; медленный, но живой туннель так не заменяется.
