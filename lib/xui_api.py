@@ -581,6 +581,11 @@ def build_xhttp_inbound_payload(loc: str, domain: str, xhttp_path: str) -> dict:
         "network": "xhttp",
         "security": "none",
         "externalProxy": [],
+        # XHTTP слушает только 127.0.0.1:11443 за локальным Nginx, который подставляет X-Forwarded-For.
+        # Без trustedXForwardedFor Xray 26+ спамит WARNING и видит 127.0.0.1 вместо IP клиента (ломает IP Limit).
+        "sockopt": {
+            "trustedXForwardedFor": ["X-Forwarded-For"],
+        },
         "xhttpSettings": {
             "host": domain,
             "path": f"/{clean_path}/",
@@ -768,16 +773,27 @@ def cmd_setup_node(args):
     check_template_geodata(api, tpl)
     api.update_xray_template(tpl)
 
-    # Сначала удаляем клиентов (по email), затем инбаунды — иначе остаются клиенты-сироты со старым UUID.
-    known_emails = {c.get("email") for c in api.list_clients()}
-    for email in ("audit_system", "user1", "user1-reality", "user1-xhttp"):
-        if email in known_emails:
-            api.delete_client(email)
+    # Сохраняем существующих VLESS-клиентов до удаления старых инбаундов, чтобы повторный запуск
+    # модуля 05 (например после my3xui self-update) не оставлял пользователей без инбаундов.
+    existing_clients = api.list_clients()
+    existing_inbounds = api.list_inbounds()
+    cur_reality, cur_xhttp, _ = find_standard_inbounds(existing_inbounds)
+    old_std_ids = {ib["id"] for ib in (cur_reality + cur_xhttp) if "id" in ib}
+    audit_exists, _, selected_emails = select_clients_to_attach(
+        existing_clients,
+        old_target_ids=old_std_ids,
+        surviving_std_ids=set(),
+        attach_clients=True,
+    )
+    preserved_emails = [email for email in selected_emails if email != "audit_system"]
 
-    existing = api.list_inbounds()
-    for ib in existing:
-        if ib.get("tag") in (REALITY_TAG, XHTTP_TAG) or ib.get("port") in (REALITY_PORT, XHTTP_PORT):
-            api.delete_inbound(ib["id"])
+    # Пересоздаём только сервисного клиента audit_system (чтобы не оставался со старым UUID),
+    # не затрагивая пользовательских клиентов (в том числе с именем user1).
+    if audit_exists:
+        api.delete_client("audit_system")
+
+    for ib in cur_reality + cur_xhttp:
+        api.delete_inbound(ib["id"])
 
     loc = detect_country_label(args.server_ip)
     client_uuid = args.client_uuid or str(uuid.uuid4())
@@ -811,6 +827,10 @@ def cmd_setup_node(args):
         "limitIp": limit_ip, "totalGB": 0, "expiryTime": 0, "enable": True, "tgId": 0,
         "comment": "System audit client", "reset": 0,
     }, [rid, xid])
+    if preserved_emails:
+        api.bulk_attach_clients(preserved_emails, [rid, xid])
+        # После удаления старого Reality инбаунда flow_override сбрасывается; восстанавливаем Vision.
+        api.bulk_adjust_flow(preserved_emails, "xtls-rprx-vision")
     api.restart_xray()
     api.wait_xray_running()
     verify_client_links(api.client_links("audit_system"), client_uuid, args.domain)
@@ -823,6 +843,7 @@ def cmd_setup_node(args):
                 "sub_id": sub_id,
                 "short_id_1": short_id_1,
                 "happ_uri": happ_uri,
+                "preserved_clients": len(preserved_emails),
             }
         )
     )
@@ -1080,18 +1101,28 @@ def cmd_recreate_inbounds(args):
     if "xhttp" in targets:
         api.add_inbound(build_xhttp_inbound_payload(loc=loc, domain=args.domain, xhttp_path=args.xhttp_path))
 
-    ibs = {i.get("tag"): i["id"] for i in api.list_inbounds()}
+    post_reality, post_xhttp, _ = find_standard_inbounds(api.list_inbounds())
+    rid = next(
+        (i["id"] for i in post_reality if i.get("tag") == REALITY_TAG),
+        post_reality[0]["id"] if post_reality else None,
+    )
+    xid = next(
+        (i["id"] for i in post_xhttp if i.get("tag") == XHTTP_TAG),
+        post_xhttp[0]["id"] if post_xhttp else None,
+    )
     recreated_ids: list[int] = []
     if "reality" in targets:
-        rid = ibs[REALITY_TAG]
+        if rid is None:
+            raise RuntimeError("Не найден пересозданный Reality инбаунд.")
         api.add_host_group(build_reality_host_group(rid, loc, args.domain))
         recreated_ids.append(rid)
     if "xhttp" in targets:
-        xid = ibs[XHTTP_TAG]
+        if xid is None:
+            raise RuntimeError("Не найден пересозданный XHTTP инбаунд.")
         api.add_host_group(build_xhttp_host_group(xid, loc, args.domain, utls_fp))
         recreated_ids.append(xid)
 
-    all_std_ids = [ibs[t] for t in (REALITY_TAG, XHTTP_TAG) if t in ibs]
+    all_std_ids = [i for i in (rid, xid) if i is not None]
     audit_created = False
     attach_errors: list[str] = []
 
@@ -1125,7 +1156,7 @@ def cmd_recreate_inbounds(args):
         # Если audit_system уже существовал, убедимся, что он привязан ко всем присутствующим стандартным инбаундам.
         if audit_exists and surviving_std_ids:
             api.bulk_attach_clients(["audit_system"], sorted(surviving_std_ids))
-            if REALITY_TAG in ibs and "reality" not in targets:
+            if rid is not None and "reality" not in targets:
                 api.bulk_adjust_flow(["audit_system"], "xtls-rprx-vision")
         if "reality" in targets:
             # После удаления Reality инбаунда flow_override клиента исчезает; восстанавливаем Vision на Reality.
@@ -1136,7 +1167,7 @@ def cmd_recreate_inbounds(args):
     api.wait_xray_running()
 
     expected_transports = tuple(
-        tr for tag, tr in ((REALITY_TAG, "tcp"), (XHTTP_TAG, "xhttp")) if tag in ibs
+        tr for ib_id, tr in ((rid, "tcp"), (xid, "xhttp")) if ib_id is not None
     )
     if (audit_exists or audit_created) and expected_transports and audit_uuid:
         verify_client_links(api.client_links("audit_system"), audit_uuid, args.domain, transports=expected_transports)

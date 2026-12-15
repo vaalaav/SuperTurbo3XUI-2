@@ -429,14 +429,31 @@ with open(os.environ["INB_LOG"], "a", encoding="utf-8") as f:
 
 cmd = sys.argv[1]
 if cmd == "inbounds-status":
-    print(json.dumps({
-        "status": "ok",
-        "reality": {"present": False, "inbounds": []},
-        "xhttp": {"present": True, "inbounds": [{"id": 2, "tag": "inbound-xhttp-packetup", "port": 11443, "enable": True, "remark": "NL - XHTTP"}]},
-        "other_inbounds": [],
-        "clients": {"total": 2, "detached": 1, "audit_system": {"exists": True, "on_reality": False, "on_xhttp": True}},
-    }))
+    if os.environ.get("MOCK_INB_MISSING") == "xhttp":
+        print(json.dumps({
+            "status": "ok",
+            "reality": {"present": True, "inbounds": [{"id": 1, "tag": "inbound-reality-selfsteal", "port": 443, "enable": True, "remark": "NL - Reality"}]},
+            "xhttp": {"present": False, "inbounds": []},
+            "other_inbounds": [],
+            "clients": {"total": 1, "detached": 0, "audit_system": {"exists": True, "on_reality": True, "on_xhttp": False}},
+        }))
+    else:
+        print(json.dumps({
+            "status": "ok",
+            "reality": {"present": False, "inbounds": []},
+            "xhttp": {"present": True, "inbounds": [{"id": 2, "tag": "inbound-xhttp-packetup", "port": 11443, "enable": True, "remark": "NL - XHTTP"}]},
+            "other_inbounds": [],
+            "clients": {"total": 2, "detached": 1, "audit_system": {"exists": True, "on_reality": False, "on_xhttp": True}},
+        }))
 elif cmd == "recreate-inbounds":
+    if os.environ.get("MOCK_INB_NOOP") == "true":
+        print(json.dumps({
+            "status": "noop",
+            "recreated": [],
+            "attached_clients": [],
+            "audit_created": False,
+        }))
+        sys.exit(0)
     if os.environ.get("MOCK_INB_FAIL") == "true":
         with open(os.environ["XUI_DB_DIR"] + "/x-ui.db", "w", encoding="utf-8") as f:
             f.write("CORRUPTED")
@@ -462,6 +479,14 @@ printf '200'
 EOF
 cat <<'EOF' > "$INB_TMP/bin/systemctl"
 #!/usr/bin/env bash
+if [[ "${1:-}" == "is-active" ]]; then
+    if [[ "${2:-}" == "ssh.socket" ]]; then
+        echo "inactive"
+        exit 3
+    fi
+    echo "active"
+    exit 0
+fi
 exit 0
 EOF
 chmod +x "$INB_TMP/bin/curl" "$INB_TMP/bin/systemctl"
@@ -522,6 +547,14 @@ check "inbounds status показывает отсутствующий Reality" 
 check "inbounds status показывает работающий XHTTP" grep -q "NL - XHTTP" <<<"$inb_st"
 check "inbounds status показывает отвязанных клиентов" grep -q "без инбаундов: 1" <<<"$inb_st"
 
+inb_st_x=$(MOCK_INB_MISSING=xhttp run_inb_cli inbounds status)
+check "inbounds status форматирует отсутствующий XHTTP без лишнего двоеточия" grep -q "XHTTP (11443): ОТСУТСТВУЕТ" <<<"$inb_st_x"
+
+rm -rf "$INB_TMP/backups/x-ui-inbounds-"*
+inb_noop=$(MOCK_INB_NOOP=true run_inb_cli inbounds recreate missing -y)
+check "inbounds recreate missing noop сообщает что пересоздание не требуется" grep -q "пересоздание не требуется" <<<"$inb_noop"
+check "inbounds recreate missing noop не оставляет лишний снимок БД" test -z "$(find "$INB_TMP/backups" -maxdepth 1 -type d -name 'x-ui-inbounds-*')"
+
 : > "$INB_LOG"
 printf 'n\n' | run_inb_cli inbounds recreate all >/dev/null
 check_not "отмена подтверждения не вызывает recreate-inbounds" grep -q "recreate-inbounds" "$INB_LOG"
@@ -544,6 +577,11 @@ check_not "inbounds recreate возвращает ошибку при сбое A
         "$INB_CLI" inbounds recreate all -y >/dev/null 2>&1
 check "при сбое recreate-inbounds база x-ui.db откатывается из снимка" \
     test "$(cat "$INB_TMP/etc_xui/x-ui.db")" == "ORIGINAL-DB"
+
+ssh_st_out=$(run_inb_cli ssh status)
+check "ssh status выводит socket: inactive в одну строку без дубля" \
+    grep -q "Служба:    active (socket: inactive)" <<<"$ssh_st_out"
+check_not "ssh status не дублирует строку inactive" grep -qx "inactive)" <<<"$ssh_st_out"
 
 echo "my3xui psiphon (статус, тест, смена страны, установка, удаление)"
 PSI_TMP="$TMP/psi_test"

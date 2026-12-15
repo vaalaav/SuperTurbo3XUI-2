@@ -574,7 +574,10 @@ ssh_manage() {
         status)
             echo -e "\n${BOLD}${CYAN}=== СТАТУС SSH (Termius) ===${NC}"
             echo "  Порт:      ${SSH_PORT:-22}"
-            echo "  Служба:    $(systemctl is-active "$ssh_unit" 2>/dev/null || echo off) (socket: $(systemctl is-active ssh.socket 2>/dev/null || echo inactive))"
+            local ssh_st sock_st
+            ssh_st=$(systemctl is-active "$ssh_unit" 2>/dev/null || true)
+            sock_st=$(systemctl is-active ssh.socket 2>/dev/null || true)
+            echo "  Служба:    ${ssh_st:-off} (socket: ${sock_st:-inactive})"
             if [[ -f /etc/ssh/sshd_config.d/00-keys-only.conf ]]; then
                 echo -e "  Пароль:    ${GREEN}ОТКЛЮЧЁН (только ключи)${NC}"
             else
@@ -891,7 +894,7 @@ for label, key, port in (("Reality:", "reality", 443), ("XHTTP:  ", "xhttp", 114
         else:
             print(f"  {warn} {label} {desc} [ОТКЛЮЧЁН]")
     else:
-        print(f"  {bad} {label.strip(':')} ({port}): ОТСУТСТВУЕТ")
+        print(f"  {bad} {label.rstrip(': ')} ({port}): ОТСУТСТВУЕТ")
 
 other = data.get("other_inbounds") or []
 if other:
@@ -1024,7 +1027,6 @@ inbounds_recreate() {
 
     local snap=""
     snap=$(_inbounds_snapshot_db || true)
-    [[ -n "$snap" ]] && echo -e "  ${CYAN}[INFO]${NC} Снимок базы панели: ${snap}"
 
     local api_out err_tmp
     err_tmp=$(mktemp)
@@ -1087,11 +1089,13 @@ PY
     )
 
     if [[ "$res_status" == "noop" ]]; then
+        [[ -n "$snap" ]] && rm -rf -- "$(dirname "$snap")"
         echo -e "${GREEN}[OK] Оба стандартных инбаунда (Reality и XHTTP) уже существуют — пересоздание не требуется.${NC}"
         echo ""
         return 0
     fi
 
+    [[ -n "$snap" ]] && echo -e "  ${CYAN}[INFO]${NC} Снимок базы панели: ${snap}"
     echo -e "${GREEN}[OK] Пересозданы инбаунды: ${recreated_list}${loc:+ (${loc})}.${NC}"
     if [[ "${attached_cnt:-0}" -gt 0 ]]; then
         echo -e "${GREEN}[OK] Привязано существующих клиентов: ${attached_cnt}.${NC}"

@@ -581,6 +581,135 @@ class SetupNodeLimitIpTest(unittest.TestCase):
     def test_defaults_limit_ip_to_zero(self) -> None:
         self.assertEqual(self._run_setup_capturing_client("")["limitIp"], 0)
 
+    def test_xhttp_inbound_configures_trusted_x_forwarded_for(self) -> None:
+        payload = xui_api.build_xhttp_inbound_payload("🌐 Node", DOMAIN, "api/v2/xh")
+        stream = json.loads(payload["streamSettings"])
+        self.assertEqual(stream["sockopt"]["trustedXForwardedFor"], ["X-Forwarded-For"])
+
+    def test_preserves_existing_clients_including_user1_and_reattaches_with_vision_flow(self) -> None:
+        state = {
+            "inbounds": [
+                {"id": 1, "tag": "in-443-tcp", "port": 443, "enable": True},
+                {"id": 2, "tag": "in-11443-tcp", "port": 11443, "enable": True},
+                {"id": 99, "tag": "custom-wg", "port": 51820, "enable": True},
+            ],
+            "clients": [
+                {"email": "audit_system", "uuid": "old-uuid", "inboundIds": [1, 2]},
+                {"email": "user1", "uuid": "22222222-2222-4222-8222-222222222222", "inboundIds": [1, 2]},
+                {"email": "alice", "uuid": "33333333-3333-4333-8333-333333333333", "inboundIds": [1, 2]},
+                {"email": "wg_only", "uuid": "", "inboundIds": [99]},
+            ],
+            "next_id": 100,
+            "deleted_clients": [],
+            "deleted_inbounds": [],
+            "bulk_attached": [],
+            "bulk_flow": [],
+        }
+
+        class DummyApi:
+            def __init__(self, *_a: object) -> None:
+                pass
+
+            def login(self) -> None:
+                pass
+
+            def get_settings(self) -> dict:
+                return {}
+
+            def get_default_xray_template(self) -> dict:
+                return copy.deepcopy(DEFAULT_TPL)
+
+            def get_xray_template(self) -> dict:
+                return copy.deepcopy(DEFAULT_TPL)
+
+            def update_settings(self, _s: dict) -> None:
+                pass
+
+            def validate_geodata(self, _tokens: list[str], _kind: str) -> list:
+                return []
+
+            def update_xray_template(self, _tpl: dict) -> None:
+                pass
+
+            def list_clients(self) -> list:
+                return copy.deepcopy(state["clients"])
+
+            def delete_client(self, email: str) -> None:
+                state["deleted_clients"].append(email)
+
+            def list_inbounds(self) -> list:
+                return copy.deepcopy(state["inbounds"])
+
+            def delete_inbound(self, inbound_id: int) -> None:
+                state["deleted_inbounds"].append(inbound_id)
+                state["inbounds"] = [ib for ib in state["inbounds"] if ib["id"] != inbound_id]
+
+            def add_inbound(self, payload: dict) -> None:
+                ib = copy.deepcopy(payload)
+                ib["id"] = state["next_id"]
+                state["next_id"] += 1
+                state["inbounds"].append(ib)
+
+            def add_host_group(self, _payload: dict) -> None:
+                pass
+
+            def add_client(self, _client: dict, _inbounds: list) -> None:
+                pass
+
+            def bulk_attach_clients(self, emails: list[str], inbound_ids: list[int]) -> dict:
+                state["bulk_attached"].append((list(emails), list(inbound_ids)))
+                return {"success": True, "obj": {"attached": len(emails), "errors": []}}
+
+            def bulk_adjust_flow(self, emails: list[str], flow: str) -> dict:
+                state["bulk_flow"].append((list(emails), flow))
+                return {"success": True, "obj": {"adjusted": len(emails)}}
+
+            def restart_xray(self) -> None:
+                pass
+
+            def wait_xray_running(self) -> None:
+                pass
+
+            def client_links(self, _email: str) -> list[str]:
+                return [GOOD_REALITY, GOOD_XHTTP]
+
+        args = argparse.Namespace(
+            panel_port="41234",
+            panel_path="p",
+            panel_user="u",
+            panel_pass="pw",
+            sub_port="48123",
+            sub_path="sub",
+            domain=DOMAIN,
+            server_ip="203.0.113.10",
+            reality_priv="priv",
+            reality_pub="pub",
+            utls_fp="chrome",
+            xhttp_path="api/v2/x",
+            client_uuid=UUID,
+            sub_id="subid",
+            short_id_1="11111111",
+            short_id_2="2222222222222222",
+            enable_happ="false",
+            enable_geo_mirror="false",
+            geo_path="",
+            limit_ip="0",
+        )
+        out = io.StringIO()
+        with (
+            mock.patch.object(xui_api, "XuiApiClient", DummyApi),
+            mock.patch.object(xui_api, "detect_country_label", return_value="🌐 Node"),
+            contextlib.redirect_stdout(out),
+        ):
+            xui_api.cmd_setup_node(args)
+
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["preserved_clients"], 2)
+        self.assertEqual(state["deleted_clients"], ["audit_system"])
+        self.assertEqual(state["deleted_inbounds"], [1, 2])
+        self.assertEqual(state["bulk_attached"], [(["user1", "alice"], [100, 101])])
+        self.assertEqual(state["bulk_flow"], [(["user1", "alice"], "xtls-rprx-vision")])
+
 
 class DetectCountryLabelTest(unittest.TestCase):
     """Определение страны сервера по IP с резервными GeoIP-источниками."""
@@ -1119,6 +1248,57 @@ class RecreateInboundsTest(unittest.TestCase):
         self.assertTrue(res["clients"]["audit_system"]["exists"])
         self.assertFalse(res["clients"]["audit_system"]["on_reality"])
         self.assertTrue(res["clients"]["audit_system"]["on_xhttp"])
+
+    def test_recreate_xhttp_recognizes_surviving_reality_by_port_with_legacy_tag(self) -> None:
+        inbounds = [
+            {"id": 1, "tag": "in-443-tcp", "port": 443, "enable": True},
+        ]
+        clients = [
+            {"email": "alice", "uuid": "22222222-2222-4222-8222-222222222222", "inboundIds": [1]},
+        ]
+        dummy_cls, state = self._make_dummy_api(
+            inbounds,
+            clients,
+            links_fn=lambda _ibs: [GOOD_REALITY, GOOD_XHTTP],
+        )
+        out = io.StringIO()
+        with (
+            mock.patch.object(xui_api, "XuiApiClient", dummy_cls),
+            mock.patch.object(xui_api, "detect_country_label", return_value="🌐 Node"),
+            contextlib.redirect_stdout(out),
+        ):
+            xui_api.cmd_recreate_inbounds(self._recreate_args("xhttp"))
+
+        res = json.loads(out.getvalue())
+        self.assertTrue(res["audit_created"])
+        client, ib_ids = state["added_clients"][0]
+        self.assertEqual(client["email"], "audit_system")
+        self.assertEqual(ib_ids, [1, 2])
+        self.assertEqual(state["bulk_attached"], [(["alice"], [2])])
+
+    def test_recreate_xhttp_adjusts_audit_flow_on_surviving_legacy_reality_tag(self) -> None:
+        inbounds = [
+            {"id": 1, "tag": "in-443-tcp", "port": 443, "enable": True},
+            {"id": 2, "tag": "in-11443-tcp", "port": 11443, "enable": True},
+        ]
+        clients = [
+            {"email": "audit_system", "uuid": UUID, "inboundIds": [1, 2]},
+        ]
+        dummy_cls, state = self._make_dummy_api(
+            inbounds,
+            clients,
+            links_fn=lambda _ibs: [GOOD_REALITY, GOOD_XHTTP],
+        )
+        out = io.StringIO()
+        with (
+            mock.patch.object(xui_api, "XuiApiClient", dummy_cls),
+            mock.patch.object(xui_api, "detect_country_label", return_value="🌐 Node"),
+            contextlib.redirect_stdout(out),
+        ):
+            xui_api.cmd_recreate_inbounds(self._recreate_args("xhttp"))
+
+        self.assertEqual(state["bulk_attached"], [(["audit_system"], [3]), (["audit_system"], [1])])
+        self.assertEqual(state["bulk_flow"], [(["audit_system"], "xtls-rprx-vision")])
 
     def test_verify_client_links_supports_single_transport(self) -> None:
         xui_api.verify_client_links([GOOD_REALITY], UUID, DOMAIN, transports=("tcp",))
