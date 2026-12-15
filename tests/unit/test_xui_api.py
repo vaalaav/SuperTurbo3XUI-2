@@ -10,6 +10,7 @@ import argparse
 import base64
 import contextlib
 import copy
+import http.client
 import io
 import json
 import os
@@ -1303,6 +1304,46 @@ class RecreateInboundsTest(unittest.TestCase):
     def test_verify_client_links_supports_single_transport(self) -> None:
         xui_api.verify_client_links([GOOD_REALITY], UUID, DOMAIN, transports=("tcp",))
         xui_api.verify_client_links([GOOD_XHTTP], UUID, DOMAIN, transports=("xhttp",))
+
+
+class UpdateGeofilesTest(unittest.TestCase):
+    """Поштучное обновление geo-файлов (обход WriteTimeout=30s в 3x-ui 3.12+)."""
+
+    def test_updates_each_geofile_individually(self) -> None:
+        client = xui_api.XuiApiClient("41234", "p", "u", "pw")
+        calls: list[str] = []
+
+        def fake_req(method: str, endpoint: str, _data=None, **_kw):
+            self.assertEqual(method, "POST")
+            calls.append(endpoint)
+            return {"success": True, "msg": "ok"}
+
+        client._req = fake_req
+        res = client.update_geofiles()
+        self.assertTrue(res["success"])
+        self.assertEqual(calls, [f"/panel/api/server/updateGeofile/{name}" for name in xui_api.GEOFILE_NAMES])
+
+    def test_retries_single_file_after_remote_disconnected(self) -> None:
+        client = xui_api.XuiApiClient("41234", "p", "u", "pw")
+        attempts: dict[str, int] = {}
+
+        def fake_req(_method: str, endpoint: str, _data=None, **_kw):
+            attempts[endpoint] = attempts.get(endpoint, 0) + 1
+            if endpoint.endswith("/geosite_RU.dat") and attempts[endpoint] == 1:
+                raise http.client.RemoteDisconnected("Remote end closed connection without response")
+            return {"success": True, "msg": "ok"}
+
+        client._req = fake_req
+        with mock.patch.object(xui_api.time, "sleep"):
+            client.update_geofiles()
+        self.assertEqual(attempts["/panel/api/server/updateGeofile/geosite_RU.dat"], 2)
+
+    def test_raises_after_exhausting_retries_on_remote_disconnected(self) -> None:
+        client = xui_api.XuiApiClient("41234", "p", "u", "pw")
+        client._req = mock.MagicMock(side_effect=http.client.RemoteDisconnected("closed"))
+        with mock.patch.object(xui_api.time, "sleep"), self.assertRaises(http.client.RemoteDisconnected):
+            client.update_geofiles()
+        self.assertEqual(client._req.call_count, 3)
 
 
 if __name__ == "__main__":

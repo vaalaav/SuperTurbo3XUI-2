@@ -7,6 +7,7 @@ clients / client_inbounds / client_traffics оставались полност�
 import argparse
 import base64
 import copy
+import http.client
 import http.cookiejar
 import json
 import os
@@ -143,10 +144,25 @@ class XuiApiClient:
         return obj
 
     def update_geofiles(self):
-        """Штатное обновление всех geo-файлов панели (Loyalsoldier, IR, RU): каждый файл сверяется
-        с дайджестом своего релиза и заменяется атомарно; Xray перезапускается, только если что-то
-        изменилось."""
-        return self._req("POST", "/panel/api/server/updateGeofile", {}, timeout=300)
+        """Штатное обновление всех geo-файлов панели (Loyalsoldier, IR, RU) по одному файлу:
+        каждый файл сверяется с дайджестом своего релиза и заменяется атомарно.
+        Обновление поштучно (/updateGeofile/<file>) нужно для 3x-ui 3.12+, где http.Server.WriteTimeout
+        равен 30 с — общий запрос на все 6 файлов превышает 30 с, и сервер обрывает соединение
+        (RemoteDisconnected) при записи ответа уже после загрузки."""
+        last_res: dict = {"success": True, "msg": ""}
+        for name in GEOFILE_NAMES:
+            endpoint = f"/panel/api/server/updateGeofile/{name}"
+            for attempt in range(3):
+                try:
+                    last_res = self._req("POST", endpoint, {}, timeout=120)
+                    break
+                except http.client.RemoteDisconnected:
+                    # Если один крупный файл (например geosite_RU.dat ~93 МБ) превысил WriteTimeout 30 с,
+                    # панель обычно уже успела установить его: повтор сверит дайджест и быстро вернёт 200.
+                    if attempt == 2:
+                        raise
+                    time.sleep(3)
+        return last_res
 
     def validate_geodata(self, tokens: list[str], kind: str) -> list[dict]:
         """Проблемные правила (нет файла или категории) среди tokens; kind — domain или ip."""
@@ -498,6 +514,15 @@ REALITY_TAG = "inbound-reality-selfsteal"
 XHTTP_TAG = "inbound-xhttp-packetup"
 REALITY_PORT = 443
 XHTTP_PORT = 11443
+
+GEOFILE_NAMES = (
+    "geoip.dat",
+    "geosite.dat",
+    "geoip_IR.dat",
+    "geosite_IR.dat",
+    "geoip_RU.dat",
+    "geosite_RU.dat",
+)
 
 DEFAULT_SNIFFING = {
     "enabled": True,
