@@ -65,7 +65,11 @@ SuperTurbo проходит весь путь за вас: задаёт неск
 
 ## ⚠️ Внимание
 
-$\color{#f85149}\textsf{\textbf{Перед}}$ $\color{#f85149}\textsf{\textbf{запуском}}$ $\color{#f85149}\textsf{\textbf{направьте}}$ $\color{#f85149}\textsf{\textbf{A-запись}}$ $\color{#f85149}\textsf{\textbf{домена}}$ $\color{#f85149}\textsf{\textbf{(или}}$ $\color{#f85149}\textsf{\textbf{поддомена)}}$ $\color{#f85149}\textsf{\textbf{на}}$ $\color{#f85149}\textsf{\textbf{IP}}$ $\color{#f85149}\textsf{\textbf{сервера}}$ $\color{#f85149}\textsf{\textbf{—}}$ $\color{#f85149}\textsf{\textbf{установщик}}$ $\color{#f85149}\textsf{\textbf{проверит}}$ $\color{#f85149}\textsf{\textbf{её}}$ $\color{#f85149}\textsf{\textbf{и}}$ $\color{#f85149}\textsf{\textbf{выпустит}}$ $\color{#f85149}\textsf{\textbf{сертификат}}$ $\color{#f85149}\textsf{\textbf{Let's}}$ $\color{#f85149}\textsf{\textbf{Encrypt.}}$
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/warning-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/warning-light.svg">
+  <img alt="Перед запуском направьте A-запись домена (или поддомена) на IP сервера — установщик проверит её и выпустит сертификат Let's Encrypt." src="docs/assets/warning-dark.svg">
+</picture>
 
 ---
 
@@ -226,7 +230,3 @@ Copyright (c) 2026 vaalaav. Код проекта распространяетс
 Перед использованием ознакомьтесь с лицензиями сторонних компонентов и правилами их применения в вашей юрисдикции.
 
 Проект предоставляется «как есть». Администратор сервера самостоятельно отвечает за настройки доступа, безопасность учётных данных, соблюдение законодательства и последствия использования развёрнутой инфраструктуры.
-
-<div align="center">
-<sub>Сделано с ❤️ для тех, кто ценит свободный интернет</sub>
-</div>
