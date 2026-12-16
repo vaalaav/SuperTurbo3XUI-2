@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🚀 SuperTurbo 3X-UI
+# 🚀 SuperTurbo 3X-UI 2
 
 ### Собственная VPN-нода на зарубежном VPS — одной командой
 
@@ -9,7 +9,6 @@
 
 [![CI](https://github.com/vaalaav/SuperTurbo3XUI-2/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/vaalaav/SuperTurbo3XUI-2/actions/workflows/ci.yml)
 ![Ubuntu](https://img.shields.io/badge/Ubuntu-24.04%20%7C%2026.04-E95420?logo=ubuntu&logoColor=white)
-![Debian](https://img.shields.io/badge/Debian-12%20%7C%2013-A81D33?logo=debian&logoColor=white)
 ![3x-ui](https://img.shields.io/badge/3x--ui-%E2%89%A5%203.11.0-2563EB)
 ![Anti-DPI](https://img.shields.io/badge/Anti--DPI-Reality%20%2B%20XHTTP-10B981)
 [![License: PolyForm Strict 1.0.0](https://img.shields.io/badge/License-PolyForm_Strict_1.0.0-orange.svg)](LICENSE)
